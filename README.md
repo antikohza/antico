@@ -16,6 +16,22 @@
     Control remote Windows and macOS laptops at full speed with zero Python, zero <code>uv</code>, and zero VC++ redistributables.<br />
     One static binary on each machine. Persistent HTTP/2 MCP proxy on your hub. Live desktop console built right in.
   </p>
+
+  <p>
+    <a href="https://github.com/antikohza/antico/releases/latest/download/antico-setup-windows-x64.exe">
+      <img src="https://img.shields.io/badge/DOWNLOAD_WINDOWS_INSTALLER-v0.1.0-FAFAFA?style=for-the-badge&labelColor=0A0A0A" alt="Download Windows Installer" />
+    </a>
+  </p>
+
+  <p>
+    <sub>
+      Direct binaries:
+      <a href="https://github.com/antikohza/antico/releases/latest/download/antico-windows-x64.exe">antico-windows-x64.exe</a> ·
+      <a href="https://github.com/antikohza/antico/releases/latest/download/antico-darwin-arm64">antico-darwin-arm64</a> ·
+      <a href="https://github.com/antikohza/antico/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a> ·
+      <a href="https://github.com/antikohza/antico/releases/latest">All releases</a>
+    </sub>
+  </p>
 </div>
 
 ---
