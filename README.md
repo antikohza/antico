@@ -13,8 +13,8 @@
   </p>
 
   <p>
-    Control remote Windows and macOS laptops at full speed with zero Python, zero <code>uv</code>, and zero VC++ redistributables.<br />
-    One static binary on each machine. Persistent HTTP/2 MCP proxy on your hub. Live desktop console built right in.
+    Full-machine control for remote Windows and macOS laptops over Tailscale — shipped as a single Rust binary.<br />
+    Shell, files, live desktop, always-on power policy, auto-updates, and 32 MCP tools. No runtimes. No open ports.
   </p>
 
   <p>
