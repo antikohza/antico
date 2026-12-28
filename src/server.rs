@@ -343,6 +343,12 @@ async fn write_audit_entry(
 
 pub async fn serve_daemon(config: AnticoConfig, bearer_token: String) -> Result<()> {
     crate::updater::cleanup_stale_binary();
+    let _keep_awake = crate::keepawake::KeepAwakeGuard::start(config.prevent_sleep);
+    tracing::info!(
+        prevent_sleep = config.prevent_sleep,
+        keep_awake_active = _keep_awake.is_active(),
+        "keep-awake guard initialized"
+    );
     let store = JobStore::open(config.jobs_path());
     store.reconcile_on_startup().await?;
     let runner = JobRunner::new(config.clone(), store, bearer_token.clone());

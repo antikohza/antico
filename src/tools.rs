@@ -486,6 +486,8 @@ pub async fn dispatch_tool(
                 "auto_update": config.auto_update,
                 "update_repo": crate::updater::effective_repo(&config.update_repo),
                 "has_agent_worker": config.agent_cmd.is_some(),
+                "prevent_sleep": config.prevent_sleep,
+                "keep_awake_active": crate::keepawake::is_globally_active(),
             }))
         }
 

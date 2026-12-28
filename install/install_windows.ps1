@@ -159,10 +159,41 @@ try {
     Write-Warning "Daemon started but /healthz probe failed: $_"
 }
 
-# Optionally disable AC sleep so this node stays reachable 24/7
+# Optionally disable AC/DC sleep, lid-close sleep, hibernate, and NIC power-saving so this node stays reachable 24/7
+# (screen can still turn off; never modifies CPU boost / processor-boost settings)
 if ($DisableSleep) {
     powercfg /change standby-timeout-ac 0
-    Write-Host "Disabled AC standby sleep (powercfg /change standby-timeout-ac 0)."
+    powercfg /change hibernate-timeout-ac 0
+    powercfg /change standby-timeout-dc 0
+    powercfg /change hibernate-timeout-dc 0
+    powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0
+    powercfg /setdcvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0
+    powercfg /hibernate off
+    # Modern Standby (S0ix): keep network connectivity active in standby (CONNECTIVITYINSTANDBY=1)
+    powercfg /setacvalueindex SCHEME_CURRENT SUB_NONE F15576E8-98B7-4186-B944-EAFA664402D9 1
+    powercfg /setdcvalueindex SCHEME_CURRENT SUB_NONE F15576E8-98B7-4186-B944-EAFA664402D9 1
+    powercfg /setactive SCHEME_CURRENT
+
+    # Best-effort physical NIC power-save disable without restarting the active adapter
+    try {
+        Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                Disable-NetAdapterPowerManagement -Name $_.Name -DeviceSleepOnDisconnect -SelectiveSuspend -NoRestart -ErrorAction SilentlyContinue
+            } catch {}
+            try {
+                $pnpId = $_.PnPDeviceID
+                if ($pnpId) {
+                    Get-CimInstance -Namespace root\WMI -ClassName MSPower_DeviceEnable -ErrorAction SilentlyContinue |
+                        Where-Object { $_.InstanceName -and $_.InstanceName.StartsWith($pnpId, [System.StringComparison]::OrdinalIgnoreCase) } |
+                        ForEach-Object {
+                            Set-CimInstance -InputObject $_ -Property @{ Enable = $false } -ErrorAction SilentlyContinue
+                        }
+                }
+            } catch {}
+        }
+    } catch {}
+
+    Write-Host "Configured always-awake power policy (AC/DC sleep, hibernate, lid-close=0; hibernate off; CONNECTIVITYINSTANDBY=1; NIC power-save disabled best-effort)."
 }
 
 Write-Host ""

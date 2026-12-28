@@ -617,15 +617,46 @@ fn run_with_timeout(
 }
 
 #[cfg(windows)]
+const BOOT_TASK_NAME: &str = "antico-boot";
+#[cfg(windows)]
+const BOOT_PORT: u16 = 8767;
+#[cfg(windows)]
+const BOOT_SERVE_HTTPS_PORT: u16 = 8443;
+#[cfg(windows)]
+const NIC_DISABLE_POWERSAVE_PS: &str = r#"
+Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object {
+    try {
+        Disable-NetAdapterPowerManagement -Name $_.Name -DeviceSleepOnDisconnect -SelectiveSuspend -NoRestart -ErrorAction SilentlyContinue
+    } catch {}
+    try {
+        $pnpId = $_.PnPDeviceID
+        if ($pnpId) {
+            Get-CimInstance -Namespace root\WMI -ClassName MSPower_DeviceEnable -ErrorAction SilentlyContinue |
+                Where-Object { $_.InstanceName -and $_.InstanceName.StartsWith($pnpId, [System.StringComparison]::OrdinalIgnoreCase) } |
+                ForEach-Object {
+                    Set-CimInstance -InputObject $_ -Property @{ Enable = $false } -ErrorAction SilentlyContinue
+                }
+        }
+    } catch {}
+}
+"#;
+
+#[cfg(windows)]
 fn cleanup_daemon_after_cancel() {
     let _ = hidden_cmd("schtasks")
         .args(["/End", "/TN", "AnticoDaemon"])
+        .output();
+    let _ = hidden_cmd("schtasks")
+        .args(["/End", "/TN", BOOT_TASK_NAME])
         .output();
     let _ = hidden_cmd("taskkill")
         .args(["/F", "/IM", "antico.exe"])
         .output();
     let _ = hidden_cmd("schtasks")
         .args(["/Delete", "/TN", "AnticoDaemon", "/F"])
+        .output();
+    let _ = hidden_cmd("schtasks")
+        .args(["/Delete", "/TN", BOOT_TASK_NAME, "/F"])
         .output();
 }
 
@@ -1174,6 +1205,9 @@ fn run_windows_install(
         if !opts.auto_update {
             cmd.arg("--no-auto-update");
         }
+        if !opts.keep_awake {
+            cmd.arg("--no-prevent-sleep");
+        }
         if !effective_update_repo.is_empty() {
             cmd.args(["--update-repo", effective_update_repo]);
         }
@@ -1229,6 +1263,10 @@ fn run_windows_install(
             obj.insert(
                 "auto_update".into(),
                 serde_json::Value::Bool(opts.auto_update),
+            );
+            obj.insert(
+                "prevent_sleep".into(),
+                serde_json::Value::Bool(opts.keep_awake),
             );
             if !effective_update_repo.is_empty() {
                 obj.insert(
@@ -1439,25 +1477,91 @@ fn run_windows_install(
         ));
     }
 
+    // Best-effort pre-login SYSTEM boot task (keeps antico reachable before user logon).
+    let boot_xml = build_boot_task_xml(&exe_path, &config_path, BOOT_PORT);
+    let boot_xml_bytes = encode_utf16le_bom(&boot_xml);
+    let boot_xml_path = antico_dir.join("boot-task.xml");
+    let _boot_xml_guard = TempFileGuard(boot_xml_path.clone());
+    if std::fs::write(&boot_xml_path, boot_xml_bytes).is_ok() {
+        let create_boot_out = hidden_cmd("schtasks")
+            .arg("/Create")
+            .arg("/TN")
+            .arg(BOOT_TASK_NAME)
+            .arg("/XML")
+            .arg(&boot_xml_path)
+            .arg("/F")
+            .output();
+        drop(_boot_xml_guard);
+        if let Ok(out) = create_boot_out {
+            if out.status.success() {
+                let _ = hidden_cmd("schtasks")
+                    .args(["/Run", "/TN", BOOT_TASK_NAME])
+                    .output();
+            }
+        }
+    }
+
+    // Best-effort Tailscale Serve route for the pre-login boot listener on HTTPS :8443.
+    let boot_serve_target = format!("http://127.0.0.1:{BOOT_PORT}");
+    let boot_https_flag = format!("--https={BOOT_SERVE_HTTPS_PORT}");
+    let mut boot_serve_cmd = hidden_cmd(&ts_exe);
+    boot_serve_cmd.args(["serve", "--bg", &boot_https_flag, &boot_serve_target]);
+    let _ = run_with_timeout(&mut boot_serve_cmd, Duration::from_secs(15), cancel);
+
     if opts.keep_awake {
-        let _ = hidden_cmd("powercfg")
-            .args(["/change", "standby-timeout-ac", "0"])
-            .output();
-        let _ = hidden_cmd("powercfg")
-            .args(["/change", "hibernate-timeout-ac", "0"])
-            .output();
-        let _ = hidden_cmd("powercfg")
-            .args([
+        // Screen off (leave monitor timeouts alone), brain + Wi-Fi never sleep.
+        // Never touch PERFBOOSTMODE or processor-boost settings.
+        let power_cmds: &[&[&str]] = &[
+            &["/change", "standby-timeout-ac", "0"],
+            &["/change", "hibernate-timeout-ac", "0"],
+            &["/change", "standby-timeout-dc", "0"],
+            &["/change", "hibernate-timeout-dc", "0"],
+            &[
                 "/setacvalueindex",
                 "SCHEME_CURRENT",
                 "SUB_BUTTONS",
                 "LIDACTION",
                 "0",
-            ])
-            .output();
-        let _ = hidden_cmd("powercfg")
-            .args(["/setactive", "SCHEME_CURRENT"])
-            .output();
+            ],
+            &[
+                "/setdcvalueindex",
+                "SCHEME_CURRENT",
+                "SUB_BUTTONS",
+                "LIDACTION",
+                "0",
+            ],
+            &["/hibernate", "off"],
+            // Modern Standby (S0ix): keep network connectivity active in standby (CONNECTIVITYINSTANDBY=1).
+            &[
+                "/setacvalueindex",
+                "SCHEME_CURRENT",
+                "SUB_NONE",
+                "F15576E8-98B7-4186-B944-EAFA664402D9",
+                "1",
+            ],
+            &[
+                "/setdcvalueindex",
+                "SCHEME_CURRENT",
+                "SUB_NONE",
+                "F15576E8-98B7-4186-B944-EAFA664402D9",
+                "1",
+            ],
+            &["/setactive", "SCHEME_CURRENT"],
+        ];
+        for args in power_cmds {
+            let _ = hidden_cmd("powercfg").args(*args).output();
+        }
+        // Best-effort NIC power-save disable without restarting the active adapter.
+        let mut nic_cmd = hidden_cmd("powershell");
+        nic_cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            NIC_DISABLE_POWERSAVE_PS,
+        ]);
+        let _ = run_with_timeout(&mut nic_cmd, Duration::from_secs(15), cancel);
     }
 
     if check_cancel() {
@@ -1605,6 +1709,37 @@ fn build_task_xml(exe_path: &Path, config_path: &Path, account: Option<&str>) ->
   </Settings>
   <Actions Context="Author">
     <Exec><Command>{exe}</Command><Arguments>serve --config "{cfg}"</Arguments></Exec>
+  </Actions>
+</Task>"#
+    )
+}
+
+#[allow(dead_code)]
+fn build_boot_task_xml(exe_path: &Path, config_path: &Path, boot_port: u16) -> String {
+    let exe = xml_escape(&exe_path.to_string_lossy());
+    let cfg = xml_escape(&config_path.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Author>NT AUTHORITY\SYSTEM</Author><Description>antico pre-login boot helper</Description></RegistrationInfo>
+  <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>{exe}</Command><Arguments>serve --config "{cfg}" --port {boot_port}</Arguments></Exec>
   </Actions>
 </Task>"#
     )
@@ -1832,6 +1967,28 @@ mod tests {
 
         let fallback = format_windows_account(Some(""), Some("Aryan"));
         assert_eq!(fallback.as_deref(), Some("Aryan"));
+    }
+
+    #[test]
+    fn build_boot_task_xml_uses_system_boot_trigger_and_escapes_paths() {
+        let xml = build_boot_task_xml(
+            Path::new(r"C:\Users\A&B\AppData\Local\antico\antico.exe"),
+            Path::new(r"C:\Users\A&B\.antico\<cfg>\config.json"),
+            8767,
+        );
+        assert!(xml.contains("<BootTrigger>"));
+        assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains("<Hidden>true</Hidden>"));
+        assert!(xml.contains("--port 8767"));
+        assert!(xml.contains(r"C:\Users\A&amp;B\AppData\Local\antico\antico.exe"));
+        assert!(xml.contains(r"C:\Users\A&amp;B\.antico\&lt;cfg&gt;\config.json"));
+        assert!(!xml.contains("InteractiveToken"));
+        assert!(!xml.to_ascii_uppercase().contains("PERFBOOSTMODE"));
     }
 
     #[test]

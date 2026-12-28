@@ -69,6 +69,8 @@ pub struct AnticoConfig {
     pub update_repo: String,
     #[serde(default = "default_update_interval_mins")]
     pub update_interval_mins: u64,
+    #[serde(default = "default_prevent_sleep")]
+    pub prevent_sleep: bool,
 }
 
 fn default_bind_host() -> String {
@@ -115,6 +117,9 @@ fn default_auto_update() -> bool {
 }
 fn default_update_interval_mins() -> u64 {
     360
+}
+fn default_prevent_sleep() -> bool {
+    true
 }
 
 impl AnticoConfig {

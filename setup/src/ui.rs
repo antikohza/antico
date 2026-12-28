@@ -703,7 +703,7 @@ impl SetupApp {
         draw_toggle_row(
             ui,
             "toggle_awake",
-            "Keep it awake when plugged in",
+            "Keep it always on (no sleep)",
             &mut self.keep_awake,
             p,
         );

@@ -32,7 +32,7 @@ flowchart LR
 ```
 
 - **Controller side:** `antico proxy` holds a persistent HTTP/2 keep-alive connection to each laptop (huge win over high-latency links), or `antico fleet` multiplexes all laptops behind one MCP entry.
-- **Node side:** `antico serve` binds strictly to `127.0.0.1:8765`, exposed privately via `tailscale serve --bg`. No public ports, no firewall rules, no runtime dependencies.
+- **Node side:** `antico serve` binds strictly to `127.0.0.1:8765`, exposed privately via `tailscale serve --bg`. A separate `antico-boot` `SYSTEM` task binds `127.0.0.1:8767` (`tailscale serve --https=8443`) for pre-login access. No public ports, no firewall rules, no runtime dependencies.
 
 ## Highlights
 
@@ -40,6 +40,8 @@ flowchart LR
 - **Bare-PC Windows installer (`antico-setup.exe`):** pure monochrome B&W installer (dark mode default, light toggle) that embeds both `antico.exe` (zlib-9 compressed) and the official Tailscale amd64 MSI. Fresh laptop needs nothing pre-installed.
 - **Full disk & admin control:** native Win32 GDI screen capture (`PerMonitorV2` DPI aware), mouse/keyboard/hotkey injection, clipboard sync, NTFS-safe file ops (junction nofollow, readonly delete), Job-Object process isolation (`KILL_ON_JOB_CLOSE`), and locale-independent networking/services inspection.
 - **Embedded Web UI (`/ui`):** zero-external-asset dark-mode desktop console baked into the binary (`GET /` → `307 /ui`). Bearer token lives in `sessionStorage` only — zero secrets embedded in HTML.
+- **Always-on keep-awake:** holds `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` on Windows or `caffeinate` on macOS (`prevent_sleep`), disables AC+DC sleep/hibernate/lid-close and NIC power-saving, and sets Modern Standby `CONNECTIVITYINSTANDBY=1` — screen turns off normally while CPU + network stay alive.
+- **Pre-login access:** registers an `antico-boot` `<BootTrigger>` `SYSTEM` task on `127.0.0.1:8767` exposed via `tailscale serve --https=8443` so rebooted laptops stay reachable at the login screen.
 - **Auto-update from GitHub Releases:** opt-out toggle in the installer (default **on**) with SHA-256 verification, atomic Windows `.new`/`.old` swap with rollback, and delayed self-restart.
 - **Multi-node fleet mode:** manage multiple machines (`spain-1`, `spain-2`, `win-gpu`) from a single MCP config with parallel `fleet_status` and `fleet_call`.
 
@@ -173,6 +175,16 @@ Auto-update is **on by default** (toggleable in the installer and via `auto_upda
   ```
 
 Set `ANTICO_GITHUB_TOKEN` only if polling a private repository.
+
+## Power & Pre-Login
+
+Always-on keep-awake is **on by default** (installer toggle **Keep it always on (no sleep)**, `--no-keep-awake`, or `prevent_sleep` in `~/.antico/config.json`):
+
+- **Runtime keep-awake:** holds `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` on Windows or `caffeinate` on macOS — the screen can still turn off normally while CPU and network stay alive.
+- **OS power policy (Windows):** disables AC+DC sleep, hibernate (`powercfg /hibernate off`), and lid-close sleep, sets Modern Standby `CONNECTIVITYINSTANDBY=1` (AC+DC), and disables NIC power-saving (best-effort). Applies in both `antico-setup.exe` and `install_windows.ps1 -DisableSleep`.
+- **Pre-login access (`antico-boot`):** registers a `<BootTrigger>` scheduled task running as `SYSTEM` on `127.0.0.1:8767`, exposed via `tailscale serve --https=8443` (best-effort), so rebooted laptops at the login screen remain reachable before sign-in.
+
+> Note: True power-off or a 0% battery still requires BIOS wake or LAN Wake-on-LAN.
 
 ## Security Model
 

@@ -1,0 +1,3 @@
+# Exclude design prototype generator scripts from GitHub's language bar
+design/** linguist-vendored
+install/** linguist-vendored

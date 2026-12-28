@@ -2,6 +2,7 @@
 
 mod config;
 mod gui;
+mod keepawake;
 mod os;
 mod proxy;
 mod runner;
@@ -68,6 +69,8 @@ enum Command {
         data_dir: String,
         #[arg(long)]
         no_auto_update: bool,
+        #[arg(long)]
+        no_prevent_sleep: bool,
         #[arg(long, default_value = "")]
         update_repo: String,
         #[arg(long)]
@@ -78,6 +81,10 @@ enum Command {
     Serve {
         #[arg(long)]
         config: Option<PathBuf>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        headless: bool,
     },
 
     /// Run the persistent keep-alive stdio MCP forwarder for one peer
@@ -143,6 +150,7 @@ async fn main() -> Result<()> {
             agent_cmd,
             data_dir,
             no_auto_update,
+            no_prevent_sleep,
             update_repo,
             force,
         } => {
@@ -202,6 +210,7 @@ async fn main() -> Result<()> {
                 auto_update: !no_auto_update,
                 update_repo: update_repo.trim().to_string(),
                 update_interval_mins: 360,
+                prevent_sleep: !no_prevent_sleep,
             };
 
             atomic_write_bytes(&config_path, serde_json::to_string_pretty(&cfg)?.as_bytes())?;
@@ -235,14 +244,24 @@ async fn main() -> Result<()> {
             );
         }
 
-        Command::Serve { config } => {
+        Command::Serve {
+            config,
+            port,
+            headless,
+        } => {
             if let Ok(raw) = std::env::var("ANTICO_RESTART_DELAY_MS") {
                 if let Ok(ms) = raw.trim().parse::<u64>() {
                     tokio::time::sleep(std::time::Duration::from_millis(ms.min(10_000))).await;
                 }
             }
             let path = config.unwrap_or_else(AnticoConfig::default_config_path);
-            let cfg = load_config(&path)?;
+            let mut cfg = load_config(&path)?;
+            if let Some(p) = port {
+                cfg.port = p;
+            }
+            if headless {
+                tracing::info!(port = cfg.port, headless = true, "starting antico daemon in headless mode");
+            }
             let tf = if !cfg.token_file.trim().is_empty() && expand_tilde(&cfg.token_file).exists() {
                 Some(cfg.token_file.as_str())
             } else if std::env::var(&cfg.token_env_var)
