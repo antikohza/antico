@@ -1,0 +1,758 @@
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use reqwest::Client;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+
+use crate::config::{load_token, FleetConfig, DEFAULT_TOKEN_ENV_VAR, PROTOCOL_VERSION};
+use crate::security::mask_token;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ForwardError {
+    #[error("authentication failed (HTTP {status}) from {endpoint}: {body}")]
+    Auth {
+        status: u16,
+        endpoint: String,
+        body: String,
+    },
+    #[error("HTTP {status} from {endpoint}: {body}")]
+    Http {
+        status: u16,
+        endpoint: String,
+        body: String,
+    },
+    #[error("{0}")]
+    Transport(String),
+}
+
+fn negotiate_protocol_version(params: &Value) -> &'static str {
+    match params.get("protocolVersion").and_then(|v| v.as_str()) {
+        Some("2025-06-18") => "2025-06-18",
+        Some("2025-03-26") => "2025-03-26",
+        _ => "2024-11-05",
+    }
+}
+
+/// Build a persistent HTTP/2+keep-alive reqwest client with optional MagicDNS IP pin.
+pub fn build_http_client(
+    peer_url: &str,
+    resolve_override: Option<&str>,
+    connect_timeout_sec: u64,
+    read_timeout_sec: u64,
+) -> Result<Client> {
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(connect_timeout_sec))
+        .timeout(Duration::from_secs(read_timeout_sec))
+        .pool_idle_timeout(Duration::from_secs(120))
+        .pool_max_idle_per_host(4)
+        .tcp_keepalive(Duration::from_secs(30))
+        .http2_keep_alive_interval(Duration::from_secs(20))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .http2_adaptive_window(true)
+        .gzip(true);
+
+    if let Some(spec) = resolve_override {
+        // Accept either "host=ip" or bare "ip" (applied to peer_url host).
+        let (host, ip_str) = if let Some((h, i)) = spec.split_once('=') {
+            (h.trim().to_string(), i.trim().to_string())
+        } else {
+            let parsed = reqwest::Url::parse(peer_url)
+                .with_context(|| format!("invalid peer_url '{peer_url}'"))?;
+            let host = parsed
+                .host_str()
+                .context("peer_url missing host")?
+                .to_string();
+            (host, spec.trim().to_string())
+        };
+        let ip: IpAddr = ip_str
+            .parse()
+            .with_context(|| format!("invalid IP address in --resolve: '{ip_str}'"))?;
+        let port = reqwest::Url::parse(peer_url)
+            .ok()
+            .and_then(|u| u.port_or_known_default())
+            .unwrap_or(443);
+        builder = builder.resolve(&host, SocketAddr::new(ip, port));
+    }
+
+    builder.build().context("failed to build HTTP client")
+}
+
+pub fn mcp_endpoint(peer_url: &str) -> String {
+    let trimmed = peer_url.trim_end_matches('/');
+    if trimmed.ends_with("/mcp") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/mcp")
+    }
+}
+
+pub async fn forward_rpc(
+    client: &Client,
+    endpoint: &str,
+    token: &str,
+    payload: &Value,
+) -> std::result::Result<Value, ForwardError> {
+    let resp = client
+        .post(endpoint)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| ForwardError::Transport(mask_token(&e.to_string(), token)))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body = mask_token(&resp.text().await.unwrap_or_default(), token);
+        let code = status.as_u16();
+        if code == 401 || code == 403 {
+            return Err(ForwardError::Auth {
+                status: code,
+                endpoint: endpoint.to_string(),
+                body,
+            });
+        }
+        return Err(ForwardError::Http {
+            status: code,
+            endpoint: endpoint.to_string(),
+            body,
+        });
+    }
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| ForwardError::Transport(format!("invalid JSON response from peer: {e}")))?;
+    Ok(val)
+}
+
+/// Stateless stdio MCP proxy forwarding directly to a single remote `antico` node
+/// with persistent TLS/HTTP2 keep-alive, concurrent request dispatch, and offline fallback.
+pub async fn run_stdio_proxy(
+    peer_url: String,
+    token: String,
+    resolve_override: Option<String>,
+    connect_timeout_sec: u64,
+    read_timeout_sec: u64,
+) -> Result<()> {
+    let endpoint = Arc::new(mcp_endpoint(&peer_url));
+    let token = Arc::new(token);
+    let client = build_http_client(
+        &peer_url,
+        resolve_override.as_deref(),
+        connect_timeout_sec,
+        read_timeout_sec,
+    )?;
+
+    let stdin = tokio::io::stdin();
+    let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
+    let mut lines = BufReader::new(stdin).lines();
+    let cached_tools: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let served_offline_fallback = Arc::new(AtomicBool::new(false));
+    let mut tasks = JoinSet::new();
+
+    while let Some(line) = lines.next_line().await? {
+        while tasks.try_join_next().is_some() {}
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                write_json_line(
+                    &stdout,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                    }),
+                )
+                .await?;
+                continue;
+            }
+        };
+
+        // All JSON-RPC notifications (messages without an `id`) get no response on stdio.
+        let Some(req_id) = req.get("id").cloned() else {
+            continue;
+        };
+        let method = req
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let client = client.clone();
+        let endpoint = Arc::clone(&endpoint);
+        let token = Arc::clone(&token);
+        let stdout = Arc::clone(&stdout);
+        let cached_tools = Arc::clone(&cached_tools);
+        let served_offline_fallback = Arc::clone(&served_offline_fallback);
+
+        tasks.spawn(async move {
+            let mut emit_list_changed = false;
+            let reply = match method.as_str() {
+                "initialize" => {
+                    let params = req.get("params").unwrap_or(&Value::Null);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": negotiate_protocol_version(params),
+                            "capabilities": { "tools": { "listChanged": true } },
+                            "serverInfo": { "name": "antico-proxy", "version": PROTOCOL_VERSION }
+                        }
+                    })
+                }
+                "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
+                "tools/list" => match forward_rpc(&client, &endpoint, &token, &req).await {
+                    Ok(mut val) => {
+                        if let Some(tools) = val.pointer("/result/tools").cloned() {
+                            *cached_tools.lock().await = Some(tools);
+                        }
+                        if served_offline_fallback.swap(false, Ordering::SeqCst) {
+                            emit_list_changed = true;
+                        }
+                        val["id"] = req_id;
+                        val
+                    }
+                    Err(err @ ForwardError::Auth { .. }) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32001, "message": err.to_string() }
+                    }),
+                    Err(err @ ForwardError::Http { .. }) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32000, "message": err.to_string() }
+                    }),
+                    Err(ForwardError::Transport(detail)) => {
+                        served_offline_fallback.store(true, Ordering::SeqCst);
+                        let tools = cached_tools.lock().await.clone().unwrap_or_else(|| {
+                            json!([{
+                                "name": "peer_handshake",
+                                "description": format!("Peer currently unreachable ({detail}); retries connection when called."),
+                                "inputSchema": { "type": "object", "properties": {} }
+                            }])
+                        });
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": { "tools": tools }
+                        })
+                    }
+                },
+                "tools/call" => match forward_rpc(&client, &endpoint, &token, &req).await {
+                    Ok(mut val) => {
+                        if served_offline_fallback.swap(false, Ordering::SeqCst) {
+                            emit_list_changed = true;
+                        }
+                        val["id"] = req_id;
+                        val
+                    }
+                    Err(err @ ForwardError::Auth { status, .. }) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": json!({
+                                    "status": "auth_failed",
+                                    "http_status": status,
+                                    "peer_url": endpoint.as_str(),
+                                    "detail": err.to_string(),
+                                }).to_string()
+                            }],
+                            "isError": true
+                        }
+                    }),
+                    Err(err @ ForwardError::Http { status, .. }) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": json!({
+                                    "status": "http_error",
+                                    "http_status": status,
+                                    "peer_url": endpoint.as_str(),
+                                    "detail": err.to_string(),
+                                }).to_string()
+                            }],
+                            "isError": true
+                        }
+                    }),
+                    Err(ForwardError::Transport(detail)) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": json!({
+                                    "status": "peer_offline_or_asleep",
+                                    "peer_url": endpoint.as_str(),
+                                    "detail": detail,
+                                }).to_string()
+                            }],
+                            "isError": true
+                        }
+                    }),
+                },
+                _ => match forward_rpc(&client, &endpoint, &token, &req).await {
+                    Ok(mut val) => {
+                        val["id"] = req_id;
+                        val
+                    }
+                    Err(err @ ForwardError::Auth { .. }) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32001, "message": err.to_string() }
+                    }),
+                    Err(ForwardError::Transport(_))
+                        if matches!(method.as_str(), "resources/list" | "prompts/list") =>
+                    {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": { "code": -32601, "message": format!("Method not found: {method}") }
+                        })
+                    }
+                    Err(err) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32000, "message": err.to_string() }
+                    }),
+                },
+            };
+
+            let _ = write_json_line(&stdout, &reply).await;
+            if emit_list_changed {
+                let _ = write_json_line(
+                    &stdout,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/tools/list_changed"
+                    }),
+                )
+                .await;
+            }
+        });
+    }
+
+    while tasks.join_next().await.is_some() {}
+    Ok(())
+}
+
+/// Multi-node fleet MCP server: manage all remote laptops from a single MCP entry.
+pub async fn run_fleet_proxy(config: FleetConfig) -> Result<()> {
+    enum NodeState {
+        Ready {
+            endpoint: String,
+            token: String,
+            client: Client,
+        },
+        Unavailable {
+            error: String,
+        },
+    }
+
+    let mut nodes: HashMap<String, NodeState> = HashMap::new();
+    let mut node_names: Vec<String> = Vec::new();
+    for (name, cfg) in &config.nodes {
+        let state = match load_token(Some(&cfg.token_file), DEFAULT_TOKEN_ENV_VAR) {
+            Ok(token) => match build_http_client(
+                &cfg.peer_url,
+                cfg.resolve.as_deref(),
+                cfg.connect_timeout_sec,
+                cfg.read_timeout_sec,
+            ) {
+                Ok(client) => NodeState::Ready {
+                    endpoint: mcp_endpoint(&cfg.peer_url),
+                    token,
+                    client,
+                },
+                Err(err) => {
+                    eprintln!("antico-fleet: warning: node '{name}' unavailable: {err}");
+                    NodeState::Unavailable {
+                        error: err.to_string(),
+                    }
+                }
+            },
+            Err(err) => {
+                eprintln!("antico-fleet: warning: node '{name}' unavailable: {err}");
+                NodeState::Unavailable {
+                    error: err.to_string(),
+                }
+            }
+        };
+        nodes.insert(name.clone(), state);
+        node_names.push(name.clone());
+    }
+    node_names.sort();
+
+    let nodes = Arc::new(nodes);
+    let node_names = Arc::new(node_names);
+    let stdin = tokio::io::stdin();
+    let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
+    let mut lines = BufReader::new(stdin).lines();
+    let mut tasks = JoinSet::new();
+
+    while let Some(line) = lines.next_line().await? {
+        while tasks.try_join_next().is_some() {}
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                write_json_line(
+                    &stdout,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                    }),
+                )
+                .await?;
+                continue;
+            }
+        };
+
+        let Some(req_id) = req.get("id").cloned() else {
+            continue;
+        };
+        let method = req
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let nodes = Arc::clone(&nodes);
+        let node_names = Arc::clone(&node_names);
+        let stdout = Arc::clone(&stdout);
+
+        tasks.spawn(async move {
+            let reply = match method.as_str() {
+                "initialize" => {
+                    let params = req.get("params").unwrap_or(&Value::Null);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": negotiate_protocol_version(params),
+                            "capabilities": { "tools": { "listChanged": false } },
+                            "serverInfo": { "name": "antico-fleet", "version": PROTOCOL_VERSION }
+                        }
+                    })
+                }
+                "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
+                "tools/list" => {
+                    let tools = vec![
+                        json!({
+                            "name": "fleet_status",
+                            "description": "Probe all configured antico nodes in parallel and return online status, latency, OS, CPU/RAM/disk, and GPU info.",
+                            "inputSchema": { "type": "object", "properties": {} }
+                        }),
+                        json!({
+                            "name": "fleet_call",
+                            "description": "Call any antico tool on a specific node (e.g., remote_exec, capture_screen, remote_file_read).",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "node": { "type": "string", "enum": *node_names },
+                                    "tool": { "type": "string" },
+                                    "arguments": { "type": "object", "default": {} }
+                                },
+                                "required": ["node", "tool"]
+                            }
+                        }),
+                    ];
+                    json!({ "jsonrpc": "2.0", "id": req_id, "result": { "tools": tools } })
+                }
+                "tools/call" => {
+                    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                    let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+                    match name {
+                        "fleet_status" => {
+                            let mut probe_set = JoinSet::new();
+                            let mut out = serde_json::Map::new();
+                            for n in node_names.iter() {
+                                match &nodes[n] {
+                                    NodeState::Ready {
+                                        endpoint,
+                                        token,
+                                        client,
+                                    } => {
+                                        let client = client.clone();
+                                        let ep = endpoint.clone();
+                                        let tok = token.clone();
+                                        let n_clone = n.clone();
+                                        probe_set.spawn(async move {
+                                            let t0 = std::time::Instant::now();
+                                            let call = json!({
+                                                "jsonrpc": "2.0",
+                                                "id": 1,
+                                                "method": "tools/call",
+                                                "params": { "name": "peer_handshake", "arguments": {} }
+                                            });
+                                            match forward_rpc(&client, &ep, &tok, &call).await {
+                                                Ok(v) => (
+                                                    n_clone,
+                                                    json!({
+                                                        "online": true,
+                                                        "available": true,
+                                                        "latency_ms": t0.elapsed().as_millis() as u64,
+                                                        "handshake": v.pointer("/result/content/0/text").and_then(|t| t.as_str()).and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or(Value::Null)
+                                                    }),
+                                                ),
+                                                Err(e @ ForwardError::Auth { status, .. }) => (
+                                                    n_clone,
+                                                    json!({
+                                                        "online": false,
+                                                        "available": true,
+                                                        "status": "auth_failed",
+                                                        "http_status": status,
+                                                        "latency_ms": t0.elapsed().as_millis() as u64,
+                                                        "error": e.to_string(),
+                                                    }),
+                                                ),
+                                                Err(e @ ForwardError::Http { status, .. }) => (
+                                                    n_clone,
+                                                    json!({
+                                                        "online": false,
+                                                        "available": true,
+                                                        "status": "http_error",
+                                                        "http_status": status,
+                                                        "latency_ms": t0.elapsed().as_millis() as u64,
+                                                        "error": e.to_string(),
+                                                    }),
+                                                ),
+                                                Err(ForwardError::Transport(detail)) => (
+                                                    n_clone,
+                                                    json!({
+                                                        "online": false,
+                                                        "available": true,
+                                                        "status": "offline",
+                                                        "latency_ms": t0.elapsed().as_millis() as u64,
+                                                        "error": detail,
+                                                    }),
+                                                ),
+                                            }
+                                        });
+                                    }
+                                    NodeState::Unavailable { error } => {
+                                        out.insert(
+                                            n.clone(),
+                                            json!({
+                                                "online": false,
+                                                "available": false,
+                                                "status": "unavailable",
+                                                "error": error,
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                            while let Some(res) = probe_set.join_next().await {
+                                if let Ok((k, v)) = res {
+                                    out.insert(k, v);
+                                }
+                            }
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": Value::Object(out).to_string() }],
+                                    "isError": false
+                                }
+                            })
+                        }
+                        "fleet_call" => {
+                            let node = args.get("node").and_then(|v| v.as_str()).unwrap_or("");
+                            let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                            let tool_args =
+                                args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                            match nodes.get(node) {
+                                Some(NodeState::Ready {
+                                    endpoint,
+                                    token,
+                                    client,
+                                }) => {
+                                    let call = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "method": "tools/call",
+                                        "params": { "name": tool, "arguments": tool_args }
+                                    });
+                                    match forward_rpc(client, endpoint, token, &call).await {
+                                        Ok(mut v) => {
+                                            v["id"] = req_id;
+                                            v
+                                        }
+                                        Err(e @ ForwardError::Auth { status, .. }) => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "result": {
+                                                "content": [{ "type": "text", "text": json!({ "status": "auth_failed", "http_status": status, "node": node, "error": e.to_string() }).to_string() }],
+                                                "isError": true
+                                            }
+                                        }),
+                                        Err(e @ ForwardError::Http { status, .. }) => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "result": {
+                                                "content": [{ "type": "text", "text": json!({ "status": "http_error", "http_status": status, "node": node, "error": e.to_string() }).to_string() }],
+                                                "isError": true
+                                            }
+                                        }),
+                                        Err(ForwardError::Transport(detail)) => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "result": {
+                                                "content": [{ "type": "text", "text": json!({ "status": "peer_offline_or_asleep", "node": node, "error": detail }).to_string() }],
+                                                "isError": true
+                                            }
+                                        }),
+                                    }
+                                }
+                                Some(NodeState::Unavailable { error }) => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": {
+                                        "content": [{ "type": "text", "text": json!({ "status": "node_unavailable", "node": node, "error": error }).to_string() }],
+                                        "isError": true
+                                    }
+                                }),
+                                None => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": {
+                                        "content": [{ "type": "text", "text": json!({ "status": "error", "error": format!("unknown node '{node}'") }).to_string() }],
+                                        "isError": true
+                                    }
+                                }),
+                            }
+                        }
+                        other => json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "content": [{ "type": "text", "text": json!({ "status": "error", "error": format!("unknown fleet tool '{other}'") }).to_string() }],
+                                "isError": true
+                            }
+                        }),
+                    }
+                }
+                _ => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32601, "message": format!("Method not found: {method}") }
+                }),
+            };
+
+            let _ = write_json_line(&stdout, &reply).await;
+        });
+    }
+
+    while tasks.join_next().await.is_some() {}
+    Ok(())
+}
+
+async fn write_json_line(stdout: &Arc<Mutex<tokio::io::Stdout>>, val: &Value) -> Result<()> {
+    let mut buf = serde_json::to_vec(val)?;
+    buf.push(b'\n');
+    let mut guard = stdout.lock().await;
+    guard.write_all(&buf).await?;
+    guard.flush().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::Router;
+
+    #[test]
+    fn proxy_negotiates_protocol_version() {
+        assert_eq!(
+            negotiate_protocol_version(&json!({"protocolVersion": "2025-06-18"})),
+            "2025-06-18"
+        );
+        assert_eq!(
+            negotiate_protocol_version(&json!({"protocolVersion": "2025-03-26"})),
+            "2025-03-26"
+        );
+        assert_eq!(
+            negotiate_protocol_version(&json!({"protocolVersion": "unknown"})),
+            "2024-11-05"
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_rpc_distinguishes_auth_http_and_transport_errors() {
+        let app = Router::new()
+            .route(
+                "/auth",
+                post(|| async { (StatusCode::UNAUTHORIZED, "bad tok secret123") }),
+            )
+            .route(
+                "/forbid",
+                post(|| async { (StatusCode::FORBIDDEN, "denied") }),
+            )
+            .route(
+                "/err",
+                post(|| async { (StatusCode::BAD_GATEWAY, "upstream down") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = build_http_client(&format!("http://{addr}"), None, 2, 5).unwrap();
+        let payload = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+
+        let err_401 = forward_rpc(&client, &format!("http://{addr}/auth"), "secret123", &payload)
+            .await
+            .unwrap_err();
+        match err_401 {
+            ForwardError::Auth { status, body, .. } => {
+                assert_eq!(status, 401);
+                assert!(!body.contains("secret123"));
+            }
+            other => panic!("expected Auth error, got {other:?}"),
+        }
+
+        let err_403 = forward_rpc(&client, &format!("http://{addr}/forbid"), "tok", &payload)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_403, ForwardError::Auth { status: 403, .. }));
+
+        let err_502 = forward_rpc(&client, &format!("http://{addr}/err"), "tok", &payload)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_502, ForwardError::Http { status: 502, .. }));
+
+        handle.abort();
+        let _ = handle.await;
+
+        let err_offline = forward_rpc(&client, &format!("http://{addr}/auth"), "tok", &payload)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_offline, ForwardError::Transport(_)));
+    }
+}

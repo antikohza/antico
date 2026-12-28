@@ -1,0 +1,7 @@
+{
+  "version": "1.106.6",
+  "filename": "tailscale-setup-1.106.6-amd64.msi",
+  "url": "https://pkgs.tailscale.com/stable/tailscale-setup-1.106.6-amd64.msi",
+  "sha256": "9b7bef47bc3b6eb717118fc591413321eb0737c59b801c5347ec71dd25cab38b",
+  "size_bytes": 171610112
+}

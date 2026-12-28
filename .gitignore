@@ -1,0 +1,10 @@
+target/
+*.token
+*.key
+token
+audit.jsonl
+jobs.json
+logs/
+dist/
+setup/assets/*.msi
+.DS_Store

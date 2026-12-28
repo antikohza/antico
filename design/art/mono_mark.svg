@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <!-- antico monochrome mark: two interlocking geometric rings representing two linked laptops -->
+  <circle cx="24" cy="32" r="14" stroke="#0A0A0A" stroke-width="2.75" />
+  <circle cx="40" cy="32" r="14" stroke="#0A0A0A" stroke-width="2.75" />
+  <line x1="25" y1="32" x2="39" y2="32" stroke="#0A0A0A" stroke-width="2" stroke-linecap="round" />
+  <circle cx="24" cy="32" r="2.75" fill="#0A0A0A" />
+  <circle cx="40" cy="32" r="2.75" fill="#0A0A0A" />
+</svg>
