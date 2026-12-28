@@ -17,7 +17,6 @@ pub fn default_denied_prefixes() -> Vec<String> {
         "~/.aws".to_string(),
         "~/.gnupg".to_string(),
         "~/.antico/token".to_string(),
-        "~/.antigravity-bridge/token".to_string(),
     ]
 }
 

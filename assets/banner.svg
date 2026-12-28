@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 420" width="1280" height="420" fill="none">
+  <!-- Pure monochrome banner matching Concept E (#0A0A0A / #FAFAFA, R == G == B) -->
+  <rect width="1280" height="420" fill="#0A0A0A" />
+
+  <!-- Outer subtle frame (rounded to match app window) -->
+  <rect x="28" y="28" width="1224" height="364" rx="14" stroke="#262626" stroke-width="1" />
+
+  <!-- Subtle horizontal datum line flanking the mark without crossing the wordmark -->
+  <line x1="28" y1="184" x2="365" y2="184" stroke="#1E1E1E" stroke-width="1" />
+  <line x1="1014" y1="184" x2="1252" y2="184" stroke="#1B1B1B" stroke-width="1" />
+
+  <!-- Subtle large architectural arcs on right edge -->
+  <circle cx="1140" cy="184" r="190" stroke="#141414" stroke-width="1" />
+  <circle cx="1140" cy="184" r="126" stroke="#1A1A1A" stroke-width="1" />
+  <circle cx="1014" cy="184" r="126" stroke="#151515" stroke-width="1" />
+
+  <!-- Extracted app hero mark (scaled 1.62x) -->
+  <g transform="translate(226, 184) scale(1.62)">
+    <line x1="-108" y1="0" x2="108" y2="0" stroke="#2A2A2A" stroke-width="0.9" />
+    <circle cx="0" cy="0" r="41" stroke="#2A2A2A" stroke-width="0.9" />
+    <circle cx="-18" cy="0" r="28" stroke="#FAFAFA" stroke-width="1.8" />
+    <circle cx="18" cy="0" r="28" stroke="#FAFAFA" stroke-width="1.8" />
+    <line x1="-18" y1="0" x2="18" y2="0" stroke="#FAFAFA" stroke-width="1.5" stroke-linecap="round" />
+    <circle cx="-18" cy="0" r="2.8" fill="#FAFAFA" />
+    <circle cx="18" cy="0" r="2.8" fill="#FAFAFA" />
+    <circle cx="0" cy="0" r="3.6" fill="#0A0A0A" stroke="#FAFAFA" stroke-width="1.5" />
+  </g>
+
+  <!-- Wordmark + tagline -->
+  <text x="412" y="198" fill="#FAFAFA" font-family="'Geist', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif" font-size="94" font-weight="600" letter-spacing="-3.4">antico</text>
+  <text x="416" y="242" fill="#A8A8A8" font-family="'Geist', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif" font-size="22" font-weight="400" letter-spacing="-0.2">Fast zero-dependency Rust remote node daemon,</text>
+  <text x="416" y="272" fill="#A8A8A8" font-family="'Geist', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif" font-size="22" font-weight="400" letter-spacing="-0.2">MCP proxy &amp; single-file Windows installer over Tailscale.</text>
+
+  <!-- Bottom metadata hairline -->
+  <line x1="64" y1="336" x2="1216" y2="336" stroke="#1F1F1F" stroke-width="1" />
+  <circle cx="72" cy="364" r="3" fill="#FAFAFA" />
+  <text x="86" y="368" fill="#8F8F8F" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" letter-spacing="1.4">PURE RUST  ·  STATIC CRT  ·  32 MCP TOOLS  ·  EMBEDDED WEB UI  ·  AUTO-UPDATE</text>
+  <text x="1216" y="368" text-anchor="end" fill="#FAFAFA" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" letter-spacing="1.2">v0.1.0  ·  MIT</text>
+</svg>

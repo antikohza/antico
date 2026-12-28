@@ -1,90 +1,136 @@
-# antico
+<div align="center">
+  <img src="assets/banner.png" alt="antico — pure Rust remote node daemon and MCP proxy over Tailscale" width="100%" />
 
-Zero-dependency, single-binary Rust remote machine daemon and MCP proxy over Tailscale. Built as a faster, leaner, cross-platform replacement for Python-based bridge setups — no Python, no `uv`, no venvs on remote Windows laptops.
+  <br />
 
-## Why `antico` beats `antigravity-bridge`
+  <p>
+    <a href="#build"><img src="https://img.shields.io/badge/rust-stable-0A0A0A?style=flat-square&labelColor=1A1A1A" alt="Rust" /></a>
+    <a href="#tools"><img src="https://img.shields.io/badge/MCP-32_tools-0A0A0A?style=flat-square&labelColor=1A1A1A" alt="32 MCP tools" /></a>
+    <a href="#security-model"><img src="https://img.shields.io/badge/network-Tailscale-0A0A0A?style=flat-square&labelColor=1A1A1A" alt="Tailscale" /></a>
+    <a href="#windows-installer"><img src="https://img.shields.io/badge/windows-single_exe-0A0A0A?style=flat-square&labelColor=1A1A1A" alt="Windows single exe" /></a>
+    <a href="#auto-update"><img src="https://img.shields.io/badge/updates-GitHub_Releases-0A0A0A?style=flat-square&labelColor=1A1A1A" alt="Auto-update" /></a>
+    <img src="https://img.shields.io/badge/license-MIT-0A0A0A?style=flat-square&labelColor=1A1A1A" alt="MIT" />
+  </p>
 
-- **Single static binary (`antico.exe`)**: cross-compiled straight from macOS via `cargo-xwin`, zero runtime dependencies on employee machines.
-- **Persistent HTTP/2 keep-alive proxy**: reuses TLS/TCP connections across tool calls (huge speedup over Spain ↔ India latency vs re-initializing TLS + MCP every call).
-- **Configurable MagicDNS override (`--resolve host=ip`)**: no hardcoded hostnames/IPs.
-- **Multi-node Fleet mode (`antico fleet`)**: control all laptops (`spain-1`, `spain-2`, `win-gpu`, etc.) from one MCP entry with parallel `fleet_status` + `fleet_call`.
-- **Upgraded native tooling (31 tools, 30 without `agent_cmd`)**:
-  - Core & jobs: `peer_handshake`, `remote_exec`, `wait_job`, `read_job_logs`, `cancel_job`, `list_jobs` (two-lane fast/GPU semaphores, Windows Job Objects `KILL_ON_JOB_CLOSE`, Unix process groups, UTF-8 safe logs, `tail`, env overrides, timeouts, token redaction)
-  - Files: `remote_file_read`, `remote_file_write` (atomic), `remote_file_edit` (exact patch), `remote_file_stat` (stat/list dir), `remote_file_transfer` (base64 + SHA-256), `fs_ops` (`mkdir`/`move`/`copy`/`delete`, denied-prefix + workspace checks on both `src` and `dst`), `fs_search` (fast iterative name + ≤2 MiB content grep)
-  - Desktop & GUI: `capture_screen` (native Win32 GDI / macOS `screencapture` with resize + JPEG/PNG compression), `list_monitors`, `mouse_action` (`move`/`click`/`double_click`/`down`/`up`/`drag`/`scroll`/`position`), `keyboard_action` (`type` Unicode / `press` / `hotkey`), `list_windows`, `window_action` (`focus`/`minimize`/`maximize`/`restore`/`close`), `clipboard_get`, `clipboard_set`
-  - Processes & sysadmin: `process_list`, `process_kill`, `service_list`, `service_control` (`start`/`stop`/`restart`), `net_info` (interfaces, Tailscale status, listening TCP ports), `power_action` (`lock`/`sleep`/`restart`/`shutdown`/`display_off`/`keep_awake_status`; `sleep`/`restart`/`shutdown` require `confirm: true`), `open_target`, `toast_notify`, `env_info` (auto-redacts sensitive env keys)
-  - Delegation: `delegate_agent_task` (configurable `agent_cmd` template with antico tokens stripped, hop=1 isolation)
-- **Built-in Web UI (`/ui`)**: zero-external-asset dark-mode operator console embedded in the binary (`GET /` redirects to `/ui`). Authenticate with the node bearer token (stored in `sessionStorage` only; zero secrets embedded in HTML) to get a live desktop viewer with mouse/keyboard/hotkey injection, clipboard sync, window switcher, quick terminal drawer, and process manager.
-- **Zero-trust auth + audit**: constant-time bearer token check, loopback/Tailscale CGNAT origin check, `Tailscale-User-Login` allowlist + 60s-cached async `tailscale whois` for tagged peers, JSONL audit log (`~/.antico/audit.jsonl`), gzip response compression.
+  <p>
+    Control remote Windows and macOS laptops at full speed with zero Python, zero <code>uv</code>, and zero VC++ redistributables.<br />
+    One static binary on each machine. Persistent HTTP/2 MCP proxy on your hub. Live desktop console built right in.
+  </p>
+</div>
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Hub["Hub (Mac / MCP Client)"] -- "HTTPS · Tailscale ACLs" --> Serve["tailscale serve :443"]
+    Serve -- "127.0.0.1:8765" --> Daemon["antico daemon (Rust)"]
+    Daemon --- UI["/ui · Live Desktop Console"]
+    Daemon --- Tools["32 Native MCP Tools"]
+    GH["GitHub Releases"] -. "SHA-256 verified auto-update" .-> Daemon
+```
+
+- **Controller side:** `antico proxy` holds a persistent HTTP/2 keep-alive connection to each laptop (huge win over high-latency links), or `antico fleet` multiplexes all laptops behind one MCP entry.
+- **Node side:** `antico serve` binds strictly to `127.0.0.1:8765`, exposed privately via `tailscale serve --bg`. No public ports, no firewall rules, no runtime dependencies.
+
+## Highlights
+
+- **Single static binary (`antico.exe`):** cross-compiled from macOS via `cargo-xwin` with `+crt-static` (zero `VCRUNTIME140.dll` dependency).
+- **Bare-PC Windows installer (`antico-setup.exe`):** pure monochrome B&W installer (dark mode default, light toggle) that embeds both `antico.exe` (zlib-9 compressed) and the official Tailscale amd64 MSI. Fresh laptop needs nothing pre-installed.
+- **Full disk & admin control:** native Win32 GDI screen capture (`PerMonitorV2` DPI aware), mouse/keyboard/hotkey injection, clipboard sync, NTFS-safe file ops (junction nofollow, readonly delete), Job-Object process isolation (`KILL_ON_JOB_CLOSE`), and locale-independent networking/services inspection.
+- **Embedded Web UI (`/ui`):** zero-external-asset dark-mode desktop console baked into the binary (`GET /` → `307 /ui`). Bearer token lives in `sessionStorage` only — zero secrets embedded in HTML.
+- **Auto-update from GitHub Releases:** opt-out toggle in the installer (default **on**) with SHA-256 verification, atomic Windows `.new`/`.old` swap with rollback, and delayed self-restart.
+- **Multi-node fleet mode:** manage multiple machines (`spain-1`, `spain-2`, `win-gpu`) from a single MCP config with parallel `fleet_status` and `fleet_call`.
+
+## Tools
+
+`antico` exposes **32 MCP tools** (`31` when `agent_cmd` is not configured):
+
+| Category | Tools |
+| :--- | :--- |
+| **Core & Jobs** | `peer_handshake`, `remote_exec` (fast/GPU lanes, UTF-8 safe), `wait_job`, `read_job_logs`, `cancel_job`, `list_jobs` |
+| **Files** | `remote_file_read`, `remote_file_write` (atomic), `remote_file_edit`, `remote_file_stat`, `remote_file_transfer` (base64 + SHA-256), `fs_ops` (`mkdir`/`move`/`copy`/`delete`), `fs_search` (Unicode name + content grep) |
+| **Desktop & GUI** | `capture_screen` (`monitor_id`, resize, JPEG/PNG), `list_monitors`, `mouse_action`, `keyboard_action` (Unicode / press / hotkey), `list_windows`, `window_action`, `clipboard_get`, `clipboard_set` |
+| **System & Ops** | `process_list`, `process_kill`, `service_list`, `service_control`, `net_info` (interfaces, Tailscale, listening ports), `power_action`, `open_target`, `toast_notify`, `env_info` (auto-redacts secrets) |
+| **Updates & Agent** | `check_update` (check or apply GitHub release + restart), `delegate_agent_task` (isolated hop=1 `agent_cmd` runner with antico tokens stripped) |
+
+## Windows Installer
+
+For a clean Windows laptop with **no** Tailscale, Python, or VC++ runtime installed:
+
+1. **Download the Tailscale amd64 MSI** into `setup/assets/tailscale-amd64.msi`.
+2. **Build the static-CRT daemon payload first** (embedded by `setup/build.rs`):
+   ```bash
+   RUSTFLAGS="-C target-feature=+crt-static" cargo xwin build --release --target x86_64-pc-windows-msvc
+   ```
+3. **Build `antico-setup.exe`** with your baked Tailscale config:
+   ```bash
+   cd setup
+   ANTICO_EMBED_AUTHKEY="tskey-auth-..." \
+   ANTICO_EMBED_HUB_LOGIN="you@example.com" \
+   ANTICO_EMBED_TAILNET="your-tailnet.ts.net" \
+   ANTICO_UPDATE_REPO="owner/antico" \
+   cargo xwin build --release --target x86_64-pc-windows-msvc
+   ```
+   Output: `setup/target/x86_64-pc-windows-msvc/release/antico-setup.exe`
+
+**Alternative ways to supply the join key:**
+- **Sidecar `join.key` (no rebuild per laptop):** drop a plain-text `join.key` (or `antico.key`) next to `antico-setup.exe`. It is wiped after setup succeeds.
+- **Interactive / CLI:** if no key is baked or beside the exe, the installer shows a masked **Join code** input (or pass `--auth-key "tskey-auth-..."`).
+
+Useful flags: `--node-id <name>`, `--hub <login>`, `--no-keep-awake`, `--allow-tagged`, `--no-auto-update`, `--light` / `--dark` / `--system-theme`, `--demo`.
 
 ## Build
 
 ```bash
-# macOS native
+# macOS native daemon
 cargo build --release
 
-# Windows x64 cross-compile (from macOS using cargo-xwin)
-cargo xwin build --release --target x86_64-pc-windows-msvc
+# Windows x64 static-CRT daemon (from macOS via cargo-xwin)
+RUSTFLAGS="-C target-feature=+crt-static" cargo xwin build --release --target x86_64-pc-windows-msvc
 ```
 
-## Deploy on a remote Windows laptop (e.g. Spain)
+Run tests:
 
-### All-in-One Bare-PC Windows Installer (`antico-setup.exe`)
+```bash
+cargo test
+cd setup && cargo test
+```
 
-For a fresh Windows PC with **zero** Tailscale, Python, or VC++ redistributables installed, build the single self-contained `antico-setup.exe` from macOS. It statically links the CRT (`+crt-static`, zero `VCRUNTIME140.dll` dependency) and embeds both `antico.exe` (zlib-9 compressed) and the official Tailscale amd64 MSI (`setup/assets/tailscale-amd64.msi`).
+## PowerShell Install (Existing Tailscale)
 
-1. **Build the static-CRT `antico.exe` payload first** (required by `setup/build.rs`):
-   ```bash
-   RUSTFLAGS="-C target-feature=+crt-static" cargo xwin build --release --target x86_64-pc-windows-msvc
-   ```
-2. **Build `antico-setup.exe`** (pick one way to supply the Tailscale join key):
-   - **Pre-baked single-use auth key (recommended for 2-click zero-prompt installs):**
-     ```bash
-     cd setup
-     ANTICO_EMBED_AUTHKEY="tskey-auth-..." cargo xwin build --release --target x86_64-pc-windows-msvc
-     ```
-   - **Sidecar `join.key` (no rebuild per laptop):** build without `ANTICO_EMBED_AUTHKEY`, then drop a plain-text `join.key` (or `antico.key`) containing a single-use `tskey-auth-...` key next to `antico-setup.exe`. The installer wipes (zero-overwrites + deletes) the sidecar file once setup succeeds.
-   - **Interactive / CLI fallback:** if Tailscale is not signed in and no pre-baked/sidecar/CLI key is present, `antico-setup.exe` shows a masked **Join code** field on Screen 01 (or accepts `--auth-key "tskey-auth-..."`).
-
-Output binary: `setup/target/x86_64-pc-windows-msvc/release/antico-setup.exe` (also supports `--node-id <name>`, `--hub <login>`, `--light` / `--dark` / `--system-theme`, and `--demo`).
-
-### PowerShell script (existing Tailscale)
-
-Alternatively, copy `target/x86_64-pc-windows-msvc/release/antico.exe` and `install/install_windows.ps1` onto the laptop, then run:
+If Tailscale is already installed on the target laptop, copy `antico.exe` and `install/install_windows.ps1`, then run:
 
 ```powershell
-.\install_windows.ps1 -NodeId spain-1 -TailscaleUser "you@example.com" -Workspace "work=C:\work" -DisableSleep
+.\install_windows.ps1 -NodeId spain-1 -TailscaleUser "you@example.com" -Workspace "pc=C:\" -DisableSleep
 ```
 
-(Optionally pass `-TailscaleAuthKey "tskey-auth-..."` to auto-join your tailnet, `-AllowTaggedPeers` if you use Tailscale tags/ACLs, and `-DisableSleep` to set `powercfg /change standby-timeout-ac 0`.)
+Optional flags: `-TailscaleAuthKey "tskey-auth-..."`, `-AllowTaggedPeers`.
 
-Copy each laptop's `%USERPROFILE%\.antico\token` into `~/.antico/spain-1.token` (chmod 600) on your Mac.
+Copy the laptop's `%USERPROFILE%\.antico\token` to `~/.antico/spain-1.token` (`chmod 600`) on your hub, then open `https://spain-1.<tailnet>.ts.net/ui` for live desktop control.
 
-Open `https://spain-1.<tailnet>.ts.net/ui` in your browser and paste the node's bearer token for live desktop control.
+## Controller MCP Config
 
-### Spain deployment checklist (security hardening)
-- **Unique token per node**: generate and store a separate bearer token for every laptop (`~/.antico/<node-id>.token`, `chmod 600` on macOS, restricted ACL via `icacls` on Windows). Never reuse tokens across machines.
-- **One-way Tailscale ACLs**: allow only your controller identity/tag (`tag:controller` or your login) to reach `tag:remote-node:443`; do **not** allow remote laptops to initiate connections back to your Mac or to each other.
-- **Dedicated Tailscale tags**: tag remote nodes (e.g., `tag:spain-node`) with key expiry managed intentionally and pass `-AllowTaggedPeers` only when needed.
-- **Loopback + Tailscale Serve only**: keep `bind_host` set to `127.0.0.1` and expose exclusively via `tailscale serve --bg http://127.0.0.1:8765` (no public port forwards or Windows Firewall allow rules).
-- **Power & uptime**: run with `-DisableSleep` (or verify `power_action` `keep_awake_status`), keep laptops on AC power, and test `antico doctor` + `/ui` before handoff.
-- **Note on multi-monitor**: `capture_screen` captures the primary monitor; use `list_monitors` to inspect virtual-desktop coordinates for secondary displays.
+**Single node:**
 
-## Controller MCP config
-
-### Per-node entries
 ```json
 {
   "mcpServers": {
     "spain-1": {
-      "command": "/Users/kohza/.local/bin/antico",
-      "args": ["proxy", "--peer-url", "https://spain-1.<tailnet>.ts.net", "--token-file", "/Users/kohza/.antico/spain-1.token"]
+      "command": "~/.local/bin/antico",
+      "args": [
+        "proxy",
+        "--peer-url", "https://spain-1.<tailnet>.ts.net",
+        "--token-file", "~/.antico/spain-1.token"
+      ]
     }
   }
 }
 ```
 
-### Single fleet entry (`~/.antico/fleet.json`)
+**Fleet mode (`~/.antico/fleet.json`):**
+
 ```json
 {
   "nodes": {
@@ -93,19 +139,70 @@ Open `https://spain-1.<tailnet>.ts.net/ui` in your browser and paste the node's 
   }
 }
 ```
+
 ```json
 {
   "mcpServers": {
     "antico-fleet": {
-      "command": "/Users/kohza/.local/bin/antico",
-      "args": ["fleet", "--config", "/Users/kohza/.antico/fleet.json"]
+      "command": "~/.local/bin/antico",
+      "args": ["fleet", "--config", "~/.antico/fleet.json"]
     }
   }
 }
 ```
+
+## Auto-Update
+
+Auto-update is **on by default** (toggleable in the installer and via `auto_update` in `~/.antico/config.json`):
+
+```json
+{
+  "auto_update": true,
+  "update_repo": "owner/antico",
+  "update_interval_mins": 360
+}
+```
+
+- Polls `https://api.github.com/repos/<owner>/<repo>/releases/latest` 60s after startup, then every `update_interval_mins` (min `15`).
+- Matches release assets by platform (`antico-windows-x64.exe` / `antico.exe`, `antico-darwin-arm64` / `antico`, etc.).
+- Strictly verifies SHA-256 when `<asset>.sha256` or `SHA256SUMS.txt` is present in the release.
+- Replaces the binary safely (`.new`/`.old` swap with rollback on Windows) and restarts cleanly.
+- Trigger or check on demand from your hub via MCP:
+  ```json
+  { "name": "check_update", "arguments": { "apply": false } }
+  ```
+
+Set `ANTICO_GITHUB_TOKEN` only if polling a private repository.
+
+## Security Model
+
+- **Unique bearer token per node:** constant-time verified, stored `chmod 600` on macOS and locked down to `SYSTEM`, `Administrators`, and the user via `icacls` on Windows.
+- **Loopback + Tailscale only:** binds to `127.0.0.1`; rejects non-loopback/non-CGNAT origins.
+- **One-way Tailscale ACLs:** allow only your hub identity to reach tagged remote nodes — block remote nodes from reaching your hub or each other.
+- **Identity allowlist + whois:** case-insensitive `Tailscale-User-Login` check with cached async `tailscale whois` for tagged peers.
+- **Audit log:** JSONL log at `~/.antico/audit.jsonl` (including failed `401`/`403` attempts), with bearer tokens automatically redacted.
 
 ## Verify
 
 ```bash
 antico doctor --peer-url https://spain-1.<tailnet>.ts.net --token-file ~/.antico/spain-1.token
 ```
+
+## Brand Assets
+
+Pure monochrome assets extracted straight from [`setup/src/ui.rs`](setup/src/ui.rs):
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg" />
+    <img src="assets/logo.svg" alt="antico logo" width="160" />
+  </picture>
+</p>
+
+- [`assets/banner.png`](assets/banner.png) / [`assets/banner.svg`](assets/banner.svg) — README hero banner
+- [`assets/logo.svg`](assets/logo.svg) / [`assets/logo-dark.svg`](assets/logo-dark.svg) — full twin-ring mark (`draw_hero_mark`)
+- [`assets/logo-mark.svg`](assets/logo-mark.svg) / [`assets/logo.png`](assets/logo.png) — compact mark & app icon (`draw_mini_mark`)
+
+## License
+
+MIT
