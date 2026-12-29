@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "antico"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -92,6 +92,7 @@ dependencies = [
  "chrono",
  "clap",
  "dirs",
+ "futures-core",
  "getrandom 0.3.4",
  "hex",
  "image",

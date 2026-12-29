@@ -1,10 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod activity;
 mod config;
 mod gui;
+mod hub;
+mod hub_ui;
 mod keepawake;
 mod os;
 mod proxy;
+mod repair;
 mod runner;
 mod security;
 mod server;
@@ -110,6 +114,26 @@ enum Command {
     Fleet {
         #[arg(long, default_value = "~/.antico/fleet.json")]
         config: String,
+    },
+
+    /// Run the local monochrome fleet hub HTTP server
+    Hub {
+        #[arg(long, default_value = "~/.antico/fleet.json")]
+        config: String,
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        #[arg(long, default_value_t = 8780)]
+        port: u16,
+    },
+
+    /// Run non-destructive 4-stage repair and connectivity verification
+    Repair {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        employee: bool,
+        #[arg(long)]
+        json: bool,
     },
 
     /// Verify token, reachability, auth, and latency to a peer node
@@ -320,6 +344,21 @@ async fn main() -> Result<()> {
         Command::Fleet { config } => {
             let cfg = load_fleet_config(&expand_tilde(&config))?;
             proxy::run_fleet_proxy(cfg).await?;
+        }
+
+        Command::Hub { config, bind, port } => {
+            crate::hub::run_hub(expand_tilde(&config), bind, port).await?;
+        }
+
+        Command::Repair {
+            config,
+            employee,
+            json: json_out,
+        } => {
+            let report = crate::repair::run_repair(config, json_out, employee).await?;
+            if report.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                std::process::exit(1);
+            }
         }
 
         Command::Doctor {

@@ -1,0 +1,21 @@
+[package]
+name = "antico-app"
+version = "0.2.0"
+edition = "2021"
+description = "Simple monochrome desktop status app for antico"
+license = "MIT"
+
+[[bin]]
+name = "antico-app"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

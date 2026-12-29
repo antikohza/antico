@@ -1,6 +1,6 @@
 [package]
 name = "antico"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "Fast, zero-dependency Rust remote node daemon and MCP proxy over Tailscale"
 license = "MIT"
@@ -16,6 +16,7 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "6"
+futures-core = "0.3"
 getrandom = "0.3"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

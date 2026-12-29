@@ -386,6 +386,17 @@ pub fn tool_definitions(_include_worker: bool) -> Vec<Value> {
     ];
 
     tools.push(json!({
+        "name": "recent_activity",
+        "description": "Return recent redacted audit activity entries for this node (newest first).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 30 }
+            }
+        }
+    }));
+
+    tools.push(json!({
         "name": "delegate_agent_task",
         "description": "Run an isolated hop=1 agent subprocess with antico tokens stripped from env.",
         "inputSchema": {
@@ -1083,6 +1094,19 @@ pub async fn dispatch_tool(
             crate::updater::check_and_maybe_apply(&repo, apply, true).await
         }
 
+        "recent_activity" => {
+            let limit = opt_u64(args, "limit").unwrap_or(30).clamp(1, 200) as usize;
+            let cfg = config.clone();
+            let events = tokio::task::spawn_blocking(move || crate::activity::recent_activity(&cfg, limit))
+                .await?;
+            let count = events.len();
+            Ok(json!({
+                "node_id": config.node_id,
+                "activity": events,
+                "count": count,
+            }))
+        }
+
         "delegate_agent_task" => {
             let prompt = opt_str(args, "prompt")
                 .context("missing 'prompt'")?
@@ -1132,5 +1156,13 @@ mod tests {
         assert!(defs_true
             .iter()
             .any(|t| t.get("name").and_then(|n| n.as_str()) == Some("delegate_agent_task")));
+    }
+
+    #[test]
+    fn recent_activity_tool_listed() {
+        let defs = tool_definitions(true);
+        assert!(defs
+            .iter()
+            .any(|t| t.get("name").and_then(|n| n.as_str()) == Some("recent_activity")));
     }
 }

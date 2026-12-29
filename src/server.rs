@@ -1,14 +1,19 @@
+use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::compression::CompressionLayer;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -39,6 +44,8 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/", get(handle_root))
         .route("/ui", get(handle_ui).layer(CompressionLayer::new()))
         .route("/healthz", get(handle_healthz))
+        .route("/api/activity", get(handle_activity))
+        .route("/stream", get(handle_stream))
         .route("/mcp", post(handle_mcp))
         .layer(DefaultBodyLimit::max(max_body))
         .layer(RequestBodyLimitLayer::new(max_body))
@@ -115,6 +122,205 @@ async fn handle_healthz(
         "protocol_version": state.config.protocol_version,
     }))
     .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ActivityQuery {
+    limit: Option<usize>,
+}
+
+async fn handle_activity(
+    State(state): State<ServerState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<ActivityQuery>,
+) -> Response {
+    let client_ip = addr.ip().to_canonical();
+    if let Err(err) = verify_request_auth(
+        &headers,
+        client_ip,
+        &state.bearer_token,
+        &state.config,
+        &state.whois_cache,
+    )
+    .await
+    {
+        if state.config.audit_log {
+            write_auth_failure_audit(&state, &headers, client_ip, "/api/activity", &err).await;
+        }
+        return (
+            err.status,
+            [(header::CONTENT_TYPE, "application/json")],
+            Json(json!({ "error": err.message, "code": err.code })),
+        )
+            .into_response();
+    }
+
+    let limit = query.limit.unwrap_or(30).clamp(1, 200);
+    let path = state.config.audit_log_path();
+    let token = state.bearer_token.to_string();
+    let events = tokio::task::spawn_blocking(move || {
+        crate::activity::read_activity_tail(&path, limit, Some(&token))
+    })
+    .await
+    .unwrap_or_default();
+    let count = events.len();
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(json!({
+            "node_id": state.config.node_id,
+            "activity": events,
+            "count": count,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamQuery {
+    monitor_id: Option<u32>,
+    max_width: Option<u32>,
+    fps: Option<u32>,
+    quality: Option<u8>,
+}
+
+struct ReceiverStream<T> {
+    rx: tokio::sync::mpsc::Receiver<T>,
+}
+
+impl<T> futures_core::Stream for ReceiverStream<T> {
+    type Item = Result<T, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx).map(|opt| opt.map(Ok))
+    }
+}
+
+fn format_mjpeg_frame(jpeg: &[u8]) -> Bytes {
+    let header = format!(
+        "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+        jpeg.len()
+    );
+    let mut buf = Vec::with_capacity(header.len() + jpeg.len() + 2);
+    buf.extend_from_slice(header.as_bytes());
+    buf.extend_from_slice(jpeg);
+    buf.extend_from_slice(b"\r\n");
+    Bytes::from(buf)
+}
+
+async fn handle_stream(
+    State(state): State<ServerState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<StreamQuery>,
+) -> Response {
+    let client_ip = addr.ip().to_canonical();
+    if let Err(err) = verify_request_auth(
+        &headers,
+        client_ip,
+        &state.bearer_token,
+        &state.config,
+        &state.whois_cache,
+    )
+    .await
+    {
+        if state.config.audit_log {
+            write_auth_failure_audit(&state, &headers, client_ip, "/stream", &err).await;
+        }
+        return (
+            err.status,
+            [(header::CONTENT_TYPE, "application/json")],
+            Json(json!({ "error": err.message, "code": err.code })),
+        )
+            .into_response();
+    }
+
+    let fps = query.fps.unwrap_or(4).clamp(1, 15);
+    let max_width = query.max_width.unwrap_or(1280).clamp(160, 4096);
+    let quality = query.quality.unwrap_or(65).clamp(10, 95);
+    let monitor_id = query.monitor_id;
+    let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(2);
+    let mut shutdown_rx = state.shutdown_tx.as_ref().map(|s| s.subscribe());
+
+    tokio::spawn(async move {
+        loop {
+            if tx.is_closed() {
+                break;
+            }
+            if let Some(ref rx_stop) = shutdown_rx {
+                if *rx_stop.borrow() {
+                    break;
+                }
+            }
+            let frame_start = Instant::now();
+            let capture = tokio::task::spawn_blocking(move || {
+                crate::os::capture_screen(None, Some(max_width), "jpeg", quality, monitor_id)
+            })
+            .await;
+
+            match capture {
+                Ok(Ok(shot)) => {
+                    if let Some(jpeg) = shot.bytes {
+                        let chunk = format_mjpeg_frame(&jpeg);
+                        if tx.send(chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    tracing::debug!(error = %e, "MJPEG frame capture failed");
+                    break;
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "MJPEG capture task panicked");
+                    break;
+                }
+            }
+
+            let elapsed = frame_start.elapsed();
+            if elapsed < frame_interval {
+                let wait = frame_interval - elapsed;
+                match shutdown_rx.as_mut() {
+                    Some(stop) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = tx.closed() => break,
+                            _ = stop.changed() => break,
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = tx.closed() => break,
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "multipart/x-mixed-replace; boundary=frame",
+        )
+        .header(
+            header::CACHE_CONTROL,
+            "no-store, no-cache, must-revalidate",
+        )
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(ReceiverStream { rx }))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn handle_single_rpc(
@@ -730,6 +936,64 @@ mod tests {
         let new_audit = std::fs::read_to_string(&audit_path).unwrap();
         assert!(new_audit.len() < 1024);
         assert!(new_audit.contains("\"tool\":\"ping\""));
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_activity_and_stream_require_auth_and_redact() {
+        let tmp = std::env::temp_dir().join(format!(
+            "antico_srv_act_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let (addr, handle) = spawn_test_server(&tmp).await;
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // Unauthenticated requests are rejected with 401.
+        let act_unauth = client.get(format!("{base}/api/activity")).send().await.unwrap();
+        assert_eq!(act_unauth.status(), StatusCode::UNAUTHORIZED);
+        let stream_unauth = client.get(format!("{base}/stream")).send().await.unwrap();
+        assert_eq!(stream_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated /api/activity returns redacted events newest-first.
+        write_audit_entry(
+            tmp.join("audit.jsonl"),
+            "test-node".into(),
+            "secret-bearer-token-xyz".into(),
+            "owner@example.com".into(),
+            "127.0.0.1".into(),
+            false,
+            "list_jobs".into(),
+            true,
+            7,
+            Some("Bearer super-secret-hdr".into()),
+        )
+        .await;
+
+        let act = client
+            .get(format!("{base}/api/activity?limit=10"))
+            .header("Authorization", "Bearer secret-bearer-token-xyz")
+            .header("Tailscale-User-Login", "owner@example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(act.status(), StatusCode::OK);
+        let body: Value = act.json().await.unwrap();
+        assert_eq!(body["node_id"], "test-node");
+        let events = body["activity"].as_array().unwrap();
+        assert!(!events.is_empty());
+        assert_eq!(events[0]["tool"], "list_jobs");
+        let serialized = serde_json::to_string(&body).unwrap();
+        assert!(!serialized.contains("secret-bearer-token-xyz"));
+        assert!(!serialized.contains("super-secret-hdr"));
+
+        // Verify MJPEG framing helper.
+        let frame = format_mjpeg_frame(b"\xff\xd8\xff\xd9");
+        let header_str = std::str::from_utf8(&frame[..frame.len() - 6]).unwrap();
+        assert!(header_str.starts_with("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\n"));
+        assert!(frame.ends_with(b"\xff\xd8\xff\xd9\r\n"));
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&tmp);
