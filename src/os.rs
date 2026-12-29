@@ -3,8 +3,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-#[cfg(unix)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use anyhow::anyhow;
@@ -79,19 +78,47 @@ impl ManagedProcess {
     pub fn kill_tree(&self) {
         #[cfg(unix)]
         {
-            unsafe {
-                let target = if self.pgid > 0 { self.pgid } else { self.pid as i32 };
-                libc::kill(-target, libc::SIGTERM);
-            }
-            let pgid = self.pgid;
-            let pid = self.pid as i32;
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(800)).await;
-                unsafe {
-                    let target = if pgid > 0 { pgid } else { pid };
-                    libc::kill(-target, libc::SIGKILL);
+            let target = if self.pgid > 0 { self.pgid } else { self.pid as i32 };
+            if target > 0 {
+                let leader_already_exited = if let Ok(mut guard) = self.child.try_lock() {
+                    matches!(guard.try_wait(), Ok(Some(_)))
+                } else {
+                    false
+                };
+                if leader_already_exited && unsafe { libc::kill(-target, 0) != 0 } {
+                    return;
                 }
-            });
+                unsafe {
+                    libc::kill(-target, libc::SIGTERM);
+                }
+                let child = Arc::clone(&self.child);
+                tokio::spawn(async move {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                    loop {
+                        if unsafe { libc::kill(-target, 0) != 0 } {
+                            return;
+                        }
+                        // Use try_lock + try_wait so we don't steal waitpid from Tokio or block wait().
+                        let leader_exited = if let Ok(mut guard) = child.try_lock() {
+                            matches!(guard.try_wait(), Ok(Some(_)))
+                        } else {
+                            false
+                        };
+                        if leader_exited && unsafe { libc::kill(-target, 0) != 0 } {
+                            return;
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            if unsafe { libc::kill(-target, 0) == 0 } {
+                                unsafe {
+                                    libc::kill(-target, libc::SIGKILL);
+                                }
+                            }
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+            }
         }
         #[cfg(windows)]
         {
@@ -286,6 +313,10 @@ pub fn spawn_command(
     })
 }
 
+/// Attach the spawned Windows child to a kill-on-close Job Object.
+/// Kept post-spawn on `tokio::process::Command` (instead of raw `CreateProcessW(CREATE_SUSPENDED)`)
+/// to avoid reimplementing Tokio's async process handle, UTF-16 env block, and stdio inheritance;
+/// every failure path logs loudly via `tracing::warn!`, and `kill_tree()` falls back to `taskkill /T /F`.
 #[cfg(windows)]
 fn attach_windows_job_object(child: &tokio::process::Child) -> usize {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -295,12 +326,19 @@ fn attach_windows_job_object(child: &tokio::process::Child) -> usize {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
+    let pid = child.id().unwrap_or(0);
     let Some(raw) = child.raw_handle() else {
+        tracing::warn!(pid, "cannot attach Windows Job Object: child raw_handle unavailable");
         return 0;
     };
     unsafe {
         let h_job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if h_job.is_null() {
+            tracing::warn!(
+                pid,
+                error = %std::io::Error::last_os_error(),
+                "CreateJobObjectW failed; child tree will rely on taskkill fallback"
+            );
             return 0;
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
@@ -312,10 +350,20 @@ fn attach_windows_job_object(child: &tokio::process::Child) -> usize {
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
         if ok == 0 {
+            tracing::warn!(
+                pid,
+                error = %std::io::Error::last_os_error(),
+                "SetInformationJobObject failed; child tree will rely on taskkill fallback"
+            );
             CloseHandle(h_job);
             return 0;
         }
         if AssignProcessToJobObject(h_job, raw as _) == 0 {
+            tracing::warn!(
+                pid,
+                error = %std::io::Error::last_os_error(),
+                "AssignProcessToJobObject failed; child tree will rely on taskkill fallback"
+            );
             CloseHandle(h_job);
             return 0;
         }
@@ -329,10 +377,14 @@ fn build_shell_command(command: &str, shell: Option<&str>) -> tokio::process::Co
         let chosen = shell.map(String::from).unwrap_or_else(default_shell);
         let lower = chosen.to_lowercase();
         if lower == "cmd" || lower.ends_with("cmd.exe") {
+            let comspec = std::env::var("COMSPEC")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "cmd.exe".to_string());
             // A nested cmd.exe after `chcp 65001` picks up UTF-8 output even under CREATE_NO_WINDOW
             // with redirected file handles (the outer cmd.exe caches the initial OEM codepage).
             let wrapped = format!("chcp 65001>nul & cmd.exe /d /s /c \"{command}\"");
-            let mut c = tokio::process::Command::new("cmd.exe");
+            let mut c = tokio::process::Command::new(comspec);
             c.raw_arg(format!("/d /s /c \"{wrapped}\""));
             c
         } else if lower == "wsl" || lower.starts_with("wsl:") {
@@ -348,14 +400,22 @@ fn build_shell_command(command: &str, shell: Option<&str>) -> tokio::process::Co
                     c.args(["-d", distro]);
                 }
             }
-            c.args(["bash", "-lc", command]);
+            c.args([
+                "--",
+                "sh",
+                "-lc",
+                "if command -v bash >/dev/null 2>&1; then exec bash -lc \"$1\"; else exec sh -lc \"$1\"; fi",
+                "sh",
+                command,
+            ]);
             c
         } else {
             let wrapped = format!(
-                "[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8; {command}"
+                "[Console]::InputEncoding = [Text.Encoding]::UTF8; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {command}"
             );
             let mut c = tokio::process::Command::new(&chosen);
             c.args([
+                "-NoLogo",
                 "-NoProfile",
                 "-NonInteractive",
                 "-ExecutionPolicy",
@@ -407,6 +467,77 @@ pub fn probe_hardware() -> HardwareStatus {
     }
 }
 
+#[cfg(any(unix, windows))]
+fn run_command_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_handle = child.stdout.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut r, &mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut r, &mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            // Do not join reader threads on timeout in case a grandchild still holds a pipe open.
+            drop(stdout_handle);
+            drop(stderr_handle);
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }))
+}
+
+fn parse_nvidia_smi_output(text: &str) -> (Option<String>, Option<u64>, Option<u64>, String) {
+    let Some(first) = text.lines().find(|l| !l.trim().is_empty()) else {
+        return (None, None, None, "unavailable_or_sleeping".to_string());
+    };
+    let parts: Vec<&str> = first.split(',').map(str::trim).collect();
+    if parts.len() < 3 || parts[0].is_empty() {
+        return (None, None, None, "unavailable_or_sleeping".to_string());
+    }
+    let name = Some(parts[0].to_string());
+    let total = parts[1].parse::<u64>().ok();
+    let free = parts[2].parse::<u64>().ok();
+    if total.is_none() || free.is_none() {
+        return (name, total, free, "unavailable_or_sleeping".to_string());
+    }
+    (name, total, free, "ok".to_string())
+}
+
 fn probe_nvidia() -> (Option<String>, Option<u64>, Option<u64>, String) {
     let mut cmd = std::process::Command::new("nvidia-smi");
     cmd.args([
@@ -419,25 +550,16 @@ fn probe_nvidia() -> (Option<String>, Option<u64>, Option<u64>, String) {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = cmd.output();
-    let Ok(out) = output else {
-        return (None, None, None, "no_nvidia_gpu".to_string());
+    let out = match run_command_with_timeout(cmd, Duration::from_millis(1500)) {
+        Ok(Some(out)) => out,
+        Ok(None) => return (None, None, None, "unavailable_or_sleeping".to_string()),
+        Err(_) => return (None, None, None, "no_nvidia_gpu".to_string()),
     };
     if !out.status.success() {
         return (None, None, None, "unavailable_or_sleeping".to_string());
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let Some(first) = text.lines().next() else {
-        return (None, None, None, "unavailable_or_sleeping".to_string());
-    };
-    let parts: Vec<&str> = first.split(',').map(str::trim).collect();
-    if parts.len() < 3 {
-        return (None, None, None, "unavailable_or_sleeping".to_string());
-    }
-    let name = Some(parts[0].to_string());
-    let total = parts[1].parse::<u64>().ok();
-    let free = parts[2].parse::<u64>().ok();
-    (name, total, free, "ok".to_string())
+    parse_nvidia_smi_output(&text)
 }
 
 #[cfg(windows)]
@@ -462,9 +584,14 @@ fn probe_power() -> (Option<bool>, Option<u8>) {
 
 #[cfg(target_os = "macos")]
 fn probe_power() -> (Option<bool>, Option<u8>) {
-    let Ok(out) = std::process::Command::new("pmset").args(["-g", "batt"]).output() else {
+    let mut cmd = std::process::Command::new("pmset");
+    cmd.args(["-g", "batt"]);
+    let Ok(Some(out)) = run_command_with_timeout(cmd, Duration::from_millis(1500)) else {
         return (None, None);
     };
+    if !out.status.success() {
+        return (None, None);
+    }
     let text = String::from_utf8_lossy(&out.stdout);
     let plugged = if text.contains("AC Power") {
         Some(true)
@@ -837,3 +964,52 @@ fn capture_raw_image(_monitor_id: Option<u32>) -> Result<(DynamicImage, i32, i32
 /// Ensure unused PathBuf warning is avoided cleanly.
 #[allow(dead_code)]
 pub fn _keep_path(_: PathBuf) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_nvidia_valid_output() {
+        let (name, total, free, status) = parse_nvidia_smi_output("NVIDIA RTX 4050, 6144, 5200\n");
+        assert_eq!(name.as_deref(), Some("NVIDIA RTX 4050"));
+        assert_eq!(total, Some(6144));
+        assert_eq!(free, Some(5200));
+        assert_eq!(status, "ok");
+    }
+
+    #[test]
+    fn parse_nvidia_vram_parse_failure_is_unavailable() {
+        let (name, total, free, status) =
+            parse_nvidia_smi_output("NVIDIA RTX 4050, [N/A], [N/A]\n");
+        assert_eq!(name.as_deref(), Some("NVIDIA RTX 4050"));
+        assert_eq!(total, None);
+        assert_eq!(free, None);
+        assert_eq!(status, "unavailable_or_sleeping");
+
+        let (name2, total2, free2, status2) =
+            parse_nvidia_smi_output("NVIDIA RTX 4050, 6144, not_a_number\n");
+        assert_eq!(name2.as_deref(), Some("NVIDIA RTX 4050"));
+        assert_eq!(total2, Some(6144));
+        assert_eq!(free2, None);
+        assert_eq!(status2, "unavailable_or_sleeping");
+    }
+
+    #[test]
+    fn parse_nvidia_empty_or_malformed_is_unavailable() {
+        assert_eq!(parse_nvidia_smi_output("").3, "unavailable_or_sleeping");
+        assert_eq!(parse_nvidia_smi_output("too,few").3, "unavailable_or_sleeping");
+        assert_eq!(parse_nvidia_smi_output(", 6144, 5200").3, "unavailable_or_sleeping");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_kills_slow_process() {
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("5");
+        let start = Instant::now();
+        let res = run_command_with_timeout(cmd, Duration::from_millis(120)).unwrap();
+        assert!(res.is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+}

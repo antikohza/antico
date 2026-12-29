@@ -113,6 +113,7 @@ $TaskXml = @"
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
+      <UserId>$UserSid</UserId>
     </LogonTrigger>
   </Triggers>
   <Principals>
@@ -146,7 +147,16 @@ $TaskXml = @"
 if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 }
-Get-Process -Name "antico" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "Name = 'antico.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine -match '\bserve\b' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
+$WaitDeadline = (Get-Date).AddSeconds(5)
+while ((Get-Date) -lt $WaitDeadline) {
+    $Listening = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+    if (-not $Listening) { break }
+    Start-Sleep -Milliseconds 200
+}
 
 Register-ScheduledTask -TaskName $TaskName -Xml $TaskXml -Force | Out-Null
 Start-ScheduledTask -TaskName $TaskName

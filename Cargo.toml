@@ -1,6 +1,6 @@
 [package]
 name = "antico"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Fast, zero-dependency Rust remote node daemon and MCP proxy over Tailscale"
 license = "MIT"

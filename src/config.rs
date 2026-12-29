@@ -16,6 +16,7 @@ pub fn default_denied_prefixes() -> Vec<String> {
         "~/.ssh".to_string(),
         "~/.aws".to_string(),
         "~/.gnupg".to_string(),
+        "~/.gemini".to_string(),
         "~/.antico/token".to_string(),
     ]
 }
@@ -71,6 +72,8 @@ pub struct AnticoConfig {
     pub update_interval_mins: u64,
     #[serde(default = "default_prevent_sleep")]
     pub prevent_sleep: bool,
+    #[serde(default = "default_max_hops")]
+    pub max_hops: u32,
 }
 
 fn default_bind_host() -> String {
@@ -120,6 +123,9 @@ fn default_update_interval_mins() -> u64 {
 }
 fn default_prevent_sleep() -> bool {
     true
+}
+fn default_max_hops() -> u32 {
+    1
 }
 
 impl AnticoConfig {
@@ -207,8 +213,16 @@ pub fn load_config(path: &Path) -> Result<AnticoConfig> {
 
 pub fn load_workspaces(path: &Path) -> WorkspacesConfig {
     match read_text_no_bom(path) {
-        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-        Err(_) => WorkspacesConfig::default(),
+        Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|e| {
+            tracing::warn!("failed to parse workspaces file {}: {}", path.display(), e);
+            WorkspacesConfig::default()
+        }),
+        Err(e) => {
+            if path.exists() {
+                tracing::warn!("failed to read workspaces file {}: {}", path.display(), e);
+            }
+            WorkspacesConfig::default()
+        }
     }
 }
 
@@ -466,6 +480,33 @@ mod tests {
         std::fs::write(&p, ok_bom).unwrap();
         assert_eq!(load_config(&p).unwrap().node_id, "n");
 
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn default_denied_prefixes_includes_gemini() {
+        let prefixes = default_denied_prefixes();
+        assert!(prefixes.iter().any(|p| p == "~/.gemini"));
+        assert!(prefixes.iter().any(|p| p == "~/.ssh"));
+        assert!(prefixes.iter().any(|p| p == "~/.antico/token"));
+    }
+
+    #[test]
+    fn max_hops_defaults_to_one() {
+        let cfg: AnticoConfig = serde_json::from_str(r#"{"node_id":"n","peer_url":"https://x"}"#).unwrap();
+        assert_eq!(cfg.max_hops, 1);
+
+        let custom: AnticoConfig =
+            serde_json::from_str(r#"{"node_id":"n","peer_url":"https://x","max_hops":2}"#).unwrap();
+        assert_eq!(custom.max_hops, 2);
+    }
+
+    #[test]
+    fn load_workspaces_malformed_json_returns_default() {
+        let p = std::env::temp_dir().join(format!("antico_ws_bad_{}.json", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&p, "{bad json").unwrap();
+        let ws = load_workspaces(&p);
+        assert!(ws.workspaces.is_empty());
         let _ = std::fs::remove_file(&p);
     }
 }

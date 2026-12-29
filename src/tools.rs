@@ -12,7 +12,7 @@ use crate::os::{capture_screen, default_shell, detect_shells, kill_pid, list_pro
 use crate::runner::JobRunner;
 use crate::util::{atomic_write_bytes, decode_utf8_slice, sha256_hex};
 
-pub fn tool_definitions(include_worker: bool) -> Vec<Value> {
+pub fn tool_definitions(_include_worker: bool) -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": "peer_handshake",
@@ -164,7 +164,7 @@ pub fn tool_definitions(include_worker: bool) -> Vec<Value> {
                     "workspace_alias": { "type": "string" },
                     "save_path": { "type": "string" },
                     "return_base64": { "type": "boolean", "default": true },
-                    "max_dimension": { "type": "integer", "minimum": 160, "maximum": 4096, "default": 1920 },
+                    "max_dimension": { "type": ["integer", "null"], "minimum": 160, "maximum": 4096, "default": 1920 },
                     "format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg" },
                     "quality": { "type": "integer", "minimum": 10, "maximum": 100, "default": 80 },
                     "monitor_id": { "type": "integer", "minimum": 0, "description": "Optional monitor id from list_monitors; defaults to the primary monitor." }
@@ -385,21 +385,19 @@ pub fn tool_definitions(include_worker: bool) -> Vec<Value> {
         }),
     ];
 
-    if include_worker {
-        tools.push(json!({
-            "name": "delegate_agent_task",
-            "description": "Run an isolated hop=1 agent subprocess via configured agent_cmd with antico tokens stripped from env.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "prompt": { "type": "string" },
-                    "workspace_alias": { "type": "string" },
-                    "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 120, "default": 20 }
-                },
-                "required": ["prompt"]
-            }
-        }));
-    }
+    tools.push(json!({
+        "name": "delegate_agent_task",
+        "description": "Run an isolated hop=1 agent subprocess with antico tokens stripped from env.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": { "type": "string" },
+                "workspace_alias": { "type": "string" },
+                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 120, "default": 20 }
+            },
+            "required": ["prompt"]
+        }
+    }));
 
     tools
 }
@@ -420,6 +418,14 @@ fn opt_i32(args: &Value, key: &str) -> Option<i32> {
 
 fn opt_bool(args: &Value, key: &str, default: bool) -> bool {
     args.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+fn parse_max_dimension(args: &Value) -> Option<u32> {
+    match args.get("max_dimension") {
+        None => Some(1920),
+        Some(Value::Null) => None,
+        Some(v) => v.as_u64().map(|n| n.clamp(160, 4096) as u32).or(Some(1920)),
+    }
 }
 
 fn resolve_cwd(config: &AnticoConfig, args: &Value) -> Result<PathBuf> {
@@ -480,7 +486,15 @@ pub async fn dispatch_tool(
                 "default_shell": default_shell(),
                 "available_shells": detect_shells(),
                 "workspaces": ws.workspaces,
-                "system": hw,
+                "system": &hw,
+                "gpu": {
+                    "gpu_name": hw.gpu_name,
+                    "vram_total_mb": hw.vram_total_mb,
+                    "vram_free_mb": hw.vram_free_mb,
+                    "gpu_status": hw.gpu_status,
+                    "plugged_in": hw.plugged_in,
+                },
+                "max_hops": config.max_hops,
                 "protocol_version": config.protocol_version,
                 "version": crate::updater::CURRENT_VERSION,
                 "auto_update": config.auto_update,
@@ -524,15 +538,10 @@ pub async fn dispatch_tool(
             let offset = opt_u64(args, "offset").unwrap_or(0);
             let limit = opt_u64(args, "limit_bytes").unwrap_or(65536) as usize;
             let tail = args.get("tail").and_then(|v| v.as_bool()).unwrap_or(false);
-            let (content, next_offset, total_bytes, eof) =
-                runner.read_job_logs(job_id, offset, limit, tail).await?;
-            Ok(json!({
-                "job_id": job_id,
-                "content": content,
-                "next_offset": next_offset,
-                "total_bytes": total_bytes,
-                "eof": eof,
-            }))
+            let slice = runner
+                .read_job_logs_with_status(job_id, offset, limit, tail)
+                .await?;
+            Ok(serde_json::to_value(slice)?)
         }
 
         "cancel_job" => {
@@ -784,9 +793,7 @@ pub async fn dispatch_tool(
                 .get("return_base64")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let max_dim = opt_u64(args, "max_dimension")
-                .map(|v| v.clamp(160, 4096) as u32)
-                .or(Some(1920));
+            let max_dim = parse_max_dimension(args);
             let format = opt_str(args, "format").unwrap_or("jpeg").to_string();
             let quality = opt_u64(args, "quality").unwrap_or(80).clamp(10, 100) as u8;
             let monitor_id = opt_u64(args, "monitor_id").map(|v| v.min(u32::MAX as u64) as u32);
@@ -1099,5 +1106,31 @@ pub async fn dispatch_tool(
         }
 
         other => bail!("unknown tool '{other}'"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_screen_max_dimension_parsing() {
+        assert_eq!(parse_max_dimension(&json!({})), Some(1920));
+        assert_eq!(parse_max_dimension(&json!({ "max_dimension": null })), None);
+        assert_eq!(parse_max_dimension(&json!({ "max_dimension": 800 })), Some(800));
+        assert_eq!(parse_max_dimension(&json!({ "max_dimension": 50 })), Some(160));
+        assert_eq!(parse_max_dimension(&json!({ "max_dimension": 9000 })), Some(4096));
+    }
+
+    #[test]
+    fn delegate_agent_task_always_listed() {
+        let defs_false = tool_definitions(false);
+        assert!(defs_false
+            .iter()
+            .any(|t| t.get("name").and_then(|n| n.as_str()) == Some("delegate_agent_task")));
+        let defs_true = tool_definitions(true);
+        assert!(defs_true
+            .iter()
+            .any(|t| t.get("name").and_then(|n| n.as_str()) == Some("delegate_agent_task")));
     }
 }

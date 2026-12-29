@@ -19,7 +19,7 @@
 
   <p>
     <a href="https://github.com/antikohza/antico/releases/latest/download/antico-setup-windows-x64.exe">
-      <img src="https://img.shields.io/badge/DOWNLOAD_WINDOWS_INSTALLER-v0.1.0-FAFAFA?style=for-the-badge&labelColor=0A0A0A" alt="Download Windows Installer" />
+      <img src="https://img.shields.io/badge/DOWNLOAD_WINDOWS_INSTALLER-v0.1.1-FAFAFA?style=for-the-badge&labelColor=0A0A0A" alt="Download Windows Installer" />
     </a>
   </p>
 

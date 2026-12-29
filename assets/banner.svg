@@ -35,5 +35,5 @@
   <line x1="64" y1="336" x2="1216" y2="336" stroke="#1F1F1F" stroke-width="1" />
   <circle cx="72" cy="364" r="3" fill="#FAFAFA" />
   <text x="86" y="368" fill="#8F8F8F" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" letter-spacing="1.4">PURE RUST  ·  STATIC CRT  ·  32 MCP TOOLS  ·  EMBEDDED WEB UI  ·  AUTO-UPDATE</text>
-  <text x="1216" y="368" text-anchor="end" fill="#FAFAFA" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" letter-spacing="1.2">v0.1.0  ·  MIT</text>
+  <text x="1216" y="368" text-anchor="end" fill="#FAFAFA" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" letter-spacing="1.2">v0.1.1  ·  MIT</text>
 </svg>

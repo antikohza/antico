@@ -44,11 +44,16 @@ fn negotiate_protocol_version(params: &Value) -> &'static str {
 pub fn build_http_client(
     peer_url: &str,
     resolve_override: Option<&str>,
-    connect_timeout_sec: u64,
+    connect_timeout_sec: f64,
     read_timeout_sec: u64,
 ) -> Result<Client> {
+    let ct = if connect_timeout_sec.is_finite() {
+        connect_timeout_sec.max(0.1)
+    } else {
+        5.0
+    };
     let mut builder = Client::builder()
-        .connect_timeout(Duration::from_secs(connect_timeout_sec))
+        .connect_timeout(Duration::from_secs_f64(ct))
         .timeout(Duration::from_secs(read_timeout_sec))
         .pool_idle_timeout(Duration::from_secs(120))
         .pool_max_idle_per_host(4)
@@ -94,6 +99,57 @@ pub fn mcp_endpoint(peer_url: &str) -> String {
     }
 }
 
+fn parse_mcp_response(content_type: &str, body: &str) -> std::result::Result<Value, String> {
+    if content_type.to_ascii_lowercase().contains("text/event-stream") {
+        let mut current_data: Vec<&str> = Vec::new();
+        let mut last_value: Option<Value> = None;
+        let mut last_rpc: Option<Value> = None;
+
+        let flush_event = |lines: &mut Vec<&str>,
+                           last_value: &mut Option<Value>,
+                           last_rpc: &mut Option<Value>| {
+            if lines.is_empty() {
+                return;
+            }
+            let payload = lines.join("\n");
+            lines.clear();
+            let trimmed = payload.trim();
+            if trimmed.is_empty() || trimmed == "[DONE]" {
+                return;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                let is_rpc = val.get("result").is_some()
+                    || val.get("error").is_some()
+                    || val.get("id").is_some();
+                if is_rpc {
+                    *last_rpc = Some(val.clone());
+                }
+                *last_value = Some(val);
+            }
+        };
+
+        for line in body.lines() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line.is_empty() {
+                flush_event(&mut current_data, &mut last_value, &mut last_rpc);
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("data:") {
+                let rest = rest.strip_prefix(' ').unwrap_or(rest);
+                current_data.push(rest);
+            }
+        }
+        flush_event(&mut current_data, &mut last_value, &mut last_rpc);
+
+        if let Some(val) = last_rpc.or(last_value) {
+            return Ok(val);
+        }
+        return Err("no JSON payload found in text/event-stream response".to_string());
+    }
+
+    serde_json::from_str::<Value>(body).map_err(|e| e.to_string())
+}
+
 pub async fn forward_rpc(
     client: &Client,
     endpoint: &str,
@@ -104,7 +160,7 @@ pub async fn forward_rpc(
         .post(endpoint)
         .header("Authorization", format!("Bearer {token}"))
         .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
+        .header("Accept", "application/json, text/event-stream")
         .json(payload)
         .send()
         .await
@@ -127,11 +183,22 @@ pub async fn forward_rpc(
             body,
         });
     }
-    let val: Value = resp
-        .json()
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = resp
+        .text()
         .await
-        .map_err(|e| ForwardError::Transport(format!("invalid JSON response from peer: {e}")))?;
-    Ok(val)
+        .map_err(|e| ForwardError::Transport(mask_token(&e.to_string(), token)))?;
+    parse_mcp_response(&content_type, &body).map_err(|e| {
+        ForwardError::Transport(mask_token(
+            &format!("invalid JSON response from peer: {e}"),
+            token,
+        ))
+    })
 }
 
 /// Stateless stdio MCP proxy forwarding directly to a single remote `antico` node
@@ -140,7 +207,7 @@ pub async fn run_stdio_proxy(
     peer_url: String,
     token: String,
     resolve_override: Option<String>,
-    connect_timeout_sec: u64,
+    connect_timeout_sec: f64,
     read_timeout_sec: u64,
 ) -> Result<()> {
     let endpoint = Arc::new(mcp_endpoint(&peer_url));
@@ -159,7 +226,18 @@ pub async fn run_stdio_proxy(
     let served_offline_fallback = Arc::new(AtomicBool::new(false));
     let mut tasks = JoinSet::new();
 
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        let line = tokio::select! {
+            _ = tasks.join_next(), if !tasks.is_empty() => {
+                continue;
+            }
+            line_res = lines.next_line() => {
+                match line_res? {
+                    Some(l) => l,
+                    None => break,
+                }
+            }
+        };
         while tasks.try_join_next().is_some() {}
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -372,7 +450,7 @@ pub async fn run_fleet_proxy(config: FleetConfig) -> Result<()> {
             Ok(token) => match build_http_client(
                 &cfg.peer_url,
                 cfg.resolve.as_deref(),
-                cfg.connect_timeout_sec,
+                cfg.connect_timeout_sec as f64,
                 cfg.read_timeout_sec,
             ) {
                 Ok(client) => NodeState::Ready {
@@ -406,7 +484,18 @@ pub async fn run_fleet_proxy(config: FleetConfig) -> Result<()> {
     let mut lines = BufReader::new(stdin).lines();
     let mut tasks = JoinSet::new();
 
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        let line = tokio::select! {
+            _ = tasks.join_next(), if !tasks.is_empty() => {
+                continue;
+            }
+            line_res = lines.next_line() => {
+                match line_res? {
+                    Some(l) => l,
+                    None => break,
+                }
+            }
+        };
         while tasks.try_join_next().is_some() {}
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -723,7 +812,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = build_http_client(&format!("http://{addr}"), None, 2, 5).unwrap();
+        let client = build_http_client(&format!("http://{addr}"), None, 2.0, 5).unwrap();
         let payload = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
 
         let err_401 = forward_rpc(&client, &format!("http://{addr}/auth"), "secret123", &payload)
@@ -754,5 +843,65 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err_offline, ForwardError::Transport(_)));
+    }
+
+    #[tokio::test]
+    async fn forward_rpc_sends_sse_accept_parses_sse_and_masks_bad_json() {
+        let app = Router::new()
+            .route(
+                "/sse",
+                post(|headers: axum::http::HeaderMap| async move {
+                    let accept = headers
+                        .get(axum::http::header::ACCEPT)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    assert!(accept.contains("application/json"));
+                    assert!(accept.contains("text/event-stream"));
+                    let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n";
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                }),
+            )
+            .route(
+                "/badjson",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        "not json secret999",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = build_http_client(&format!("http://{addr}"), None, 1.5, 5).unwrap();
+        let payload = json!({"jsonrpc": "2.0", "id": 7, "method": "ping"});
+        let res = forward_rpc(&client, &format!("http://{addr}/sse"), "secret999", &payload)
+            .await
+            .unwrap();
+        assert_eq!(res["id"], 7);
+        assert_eq!(res["result"]["ok"], true);
+
+        let err = forward_rpc(
+            &client,
+            &format!("http://{addr}/badjson"),
+            "secret999",
+            &payload,
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("invalid JSON response"));
+        assert!(!msg.contains("secret999"));
+
+        handle.abort();
     }
 }

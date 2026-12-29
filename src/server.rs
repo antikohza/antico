@@ -21,6 +21,7 @@ use crate::security::{
 use crate::store::JobStore;
 use crate::tools::{dispatch_tool, tool_definitions};
 
+const MAX_AUDIT_BYTES: u64 = 10 * 1024 * 1024;
 static AUDIT_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
 
 #[derive(Clone)]
@@ -111,59 +112,26 @@ async fn handle_healthz(
         "status": "ok",
         "node_id": state.config.node_id,
         "os": crate::os::os_name(),
-        "protocol_version": PROTOCOL_VERSION,
+        "protocol_version": state.config.protocol_version,
     }))
     .into_response()
 }
 
-async fn handle_mcp(
-    State(state): State<ServerState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let client_ip = addr.ip().to_canonical();
-    let identity = match verify_request_auth(
-        &headers,
-        client_ip,
-        &state.bearer_token,
-        &state.config,
-        &state.whois_cache,
-    )
-    .await
-    {
-        Ok(id) => id,
-        Err(err) => {
-            if state.config.audit_log {
-                write_auth_failure_audit(&state, &headers, client_ip, "/mcp", &err).await;
-            }
-            return (
-                err.status,
-                Json(json!({ "error": err.message, "code": err.code })),
-            )
-                .into_response();
-        }
-    };
+async fn handle_single_rpc(
+    state: &ServerState,
+    identity: &crate::security::CallerIdentity,
+    req: Value,
+) -> Option<Value> {
+    if !req.is_object() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "Invalid Request" }
+        }));
+    }
 
-    let req: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
-                })),
-            )
-                .into_response();
-        }
-    };
-
-    // JSON-RPC notifications have no id and expect 202 Accepted with empty body.
-    let Some(id) = req.get("id").cloned() else {
-        return StatusCode::ACCEPTED.into_response();
-    };
+    // JSON-RPC notifications have no id and expect no response body.
+    let id = req.get("id").cloned()?;
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
@@ -194,7 +162,7 @@ async fn handle_mcp(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": tool_definitions(state.config.agent_cmd.is_some())
+                "tools": tool_definitions(true)
             }
         }),
 
@@ -263,7 +231,97 @@ async fn handle_mcp(
         }),
     };
 
-    (StatusCode::OK, Json(response_json)).into_response()
+    Some(response_json)
+}
+
+async fn handle_mcp(
+    State(state): State<ServerState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let client_ip = addr.ip().to_canonical();
+    let identity = match verify_request_auth(
+        &headers,
+        client_ip,
+        &state.bearer_token,
+        &state.config,
+        &state.whois_cache,
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(err) => {
+            if state.config.audit_log {
+                write_auth_failure_audit(&state, &headers, client_ip, "/mcp", &err).await;
+            }
+            return (
+                err.status,
+                [(header::CONTENT_TYPE, "application/json")],
+                Json(json!({ "error": err.message, "code": err.code })),
+            )
+                .into_response();
+        }
+    };
+
+    // Accept both `application/json` and `text/event-stream` on POST /mcp; always reply with JSON.
+    let req: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(header::CONTENT_TYPE, "application/json")],
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    match req {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32600, "message": "Invalid Request: empty batch" }
+                    })),
+                )
+                    .into_response();
+            }
+            let mut responses = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(resp) = handle_single_rpc(&state, &identity, item).await {
+                    responses.push(resp);
+                }
+            }
+            if responses.is_empty() {
+                StatusCode::ACCEPTED.into_response()
+            } else {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    Json(Value::Array(responses)),
+                )
+                    .into_response()
+            }
+        }
+        single => match handle_single_rpc(&state, &identity, single).await {
+            Some(response_json) => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                Json(response_json),
+            )
+                .into_response(),
+            None => StatusCode::ACCEPTED.into_response(),
+        },
+    }
 }
 
 async fn write_auth_failure_audit(
@@ -319,6 +377,15 @@ async fn write_audit_entry(
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > MAX_AUDIT_BYTES {
+                let mut rotated = path.as_os_str().to_os_string();
+                rotated.push(".1");
+                let rotated_path = std::path::PathBuf::from(rotated);
+                let _ = std::fs::remove_file(&rotated_path);
+                let _ = std::fs::rename(&path, &rotated_path);
+            }
+        }
         let entry = json!({
             "ts": Utc::now().to_rfc3339(),
             "node_id": node_id,
@@ -350,7 +417,7 @@ pub async fn serve_daemon(config: AnticoConfig, bearer_token: String) -> Result<
         "keep-awake guard initialized"
     );
     let store = JobStore::open(config.jobs_path());
-    store.reconcile_on_startup().await?;
+    let _ = store.reconcile_on_startup().await?;
     let runner = JobRunner::new(config.clone(), store, bearer_token.clone());
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -510,6 +577,159 @@ mod tests {
         let audit = std::fs::read_to_string(tmp.join("audit.jsonl")).unwrap();
         assert!(audit.contains("auth:/mcp:invalid_token"));
         assert!(!audit.contains("secret-bearer-token-xyz"));
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mcp_batch_accept_sse_delegate_tool_and_healthz_version() {
+        let tmp = std::env::temp_dir().join(format!(
+            "antico_srv_parity_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut cfg: AnticoConfig = serde_json::from_value(json!({
+            "node_id": "parity-node",
+            "peer_url": "https://parity-node.example.ts.net",
+            "allowed_tailscale_users": ["owner@example.com"],
+            "data_dir": tmp.to_string_lossy(),
+            "audit_log": true,
+            "protocol_version": "2.3.4",
+            "max_transfer_bytes": 4 * 1024 * 1024,
+        }))
+        .unwrap();
+        cfg.agent_cmd = None;
+        let store = JobStore::open(cfg.jobs_path());
+        let token = "secret-parity-tok".to_string();
+        let runner = JobRunner::new(cfg.clone(), store, token.clone());
+        let state = ServerState {
+            config: Arc::new(cfg),
+            bearer_token: Arc::new(token),
+            runner,
+            whois_cache: WhoisCache::default(),
+            shutdown_tx: None,
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // /healthz uses state.config.protocol_version
+        let hz: Value = client
+            .get(format!("{base}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hz["protocol_version"], "2.3.4");
+
+        // tools/list always exposes delegate_agent_task even when agent_cmd is None
+        let tools_resp = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", "Bearer secret-parity-tok")
+            .header("Tailscale-User-Login", "owner@example.com")
+            .header("Accept", "text/event-stream")
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tools_resp.status(), StatusCode::OK);
+        assert_eq!(
+            tools_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let tools_body: Value = tools_resp.json().await.unwrap();
+        let has_delegate = tools_body["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "delegate_agent_task");
+        assert!(has_delegate);
+
+        // Batch array with mix of requests and notifications omits notifications
+        let batch_resp = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", "Bearer secret-parity-tok")
+            .header("Tailscale-User-Login", "owner@example.com")
+            .json(&json!([
+                { "jsonrpc": "2.0", "id": 10, "method": "ping" },
+                { "jsonrpc": "2.0", "method": "notifications/initialized" },
+                { "jsonrpc": "2.0", "id": 11, "method": "unknown_method" }
+            ]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(batch_resp.status(), StatusCode::OK);
+        let arr: Vec<Value> = batch_resp.json().await.unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], 10);
+        assert_eq!(arr[1]["id"], 11);
+        assert_eq!(arr[1]["error"]["code"], -32601);
+
+        // All-notification batch returns 202
+        let notif_batch = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", "Bearer secret-parity-tok")
+            .header("Tailscale-User-Login", "owner@example.com")
+            .json(&json!([
+                { "jsonrpc": "2.0", "method": "notifications/initialized" }
+            ]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(notif_batch.status(), StatusCode::ACCEPTED);
+
+        // Empty batch returns 400
+        let empty_batch = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", "Bearer secret-parity-tok")
+            .header("Tailscale-User-Login", "owner@example.com")
+            .json(&json!([]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(empty_batch.status(), StatusCode::BAD_REQUEST);
+
+        // Audit rotation at > 10 MiB
+        let audit_path = tmp.join("audit.jsonl");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(&audit_path, vec![b'x'; (MAX_AUDIT_BYTES as usize) + 16]).unwrap();
+        write_audit_entry(
+            audit_path.clone(),
+            "parity-node".into(),
+            "secret-parity-tok".into(),
+            "owner@example.com".into(),
+            "127.0.0.1".into(),
+            false,
+            "ping".into(),
+            true,
+            1,
+            None,
+        )
+        .await;
+        let rotated_path = tmp.join("audit.jsonl.1");
+        assert!(rotated_path.exists());
+        assert_eq!(
+            std::fs::metadata(&rotated_path).unwrap().len(),
+            MAX_AUDIT_BYTES + 16
+        );
+        let new_audit = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(new_audit.len() < 1024);
+        assert!(new_audit.contains("\"tool\":\"ping\""));
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&tmp);
