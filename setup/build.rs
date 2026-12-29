@@ -18,9 +18,16 @@ fn main() {
         manifest_dir.join("../target/release/antico")
     };
 
+    let app_candidate = if target_os == "windows" {
+        manifest_dir.join("../desktop-app/target/x86_64-pc-windows-msvc/release/antico-app.exe")
+    } else {
+        manifest_dir.join("../desktop-app/target/release/antico-app")
+    };
+
     let ts_msi = manifest_dir.join("assets/tailscale-amd64.msi");
 
     println!("cargo:rerun-if-changed={}", candidate.display());
+    println!("cargo:rerun-if-changed={}", app_candidate.display());
     println!("cargo:rerun-if-changed={}", ts_msi.display());
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=ANTICO_EMBED_AUTHKEY");
@@ -84,6 +91,45 @@ fn main() {
              pub const PAYLOAD_RAW_LEN: usize = 0;\n\
              pub const PAYLOAD_SHA256: &str = \"\";\n\
              pub const PAYLOAD_ZLIB: &[u8] = &[];\n",
+        );
+    }
+
+    let app_zlib_out = out_dir.join("antico-app.payload.zlib");
+    if app_candidate.is_file() {
+        let raw = std::fs::read(&app_candidate).expect("failed to read antico-app payload binary");
+        let mut hasher = Sha256::new();
+        hasher.update(&raw);
+        let sha = hex::encode(hasher.finalize());
+
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+        encoder
+            .write_all(&raw)
+            .expect("zlib compression failed for antico-app");
+        let compressed = encoder.finish().expect("zlib finish failed for antico-app");
+        std::fs::write(&app_zlib_out, &compressed)
+            .expect("failed to write compressed antico-app payload");
+
+        meta.push_str(&format!(
+            "pub const APP_PAYLOAD_PRESENT: bool = true;\n\
+             pub const APP_PAYLOAD_RAW_LEN: usize = {};\n\
+             pub const APP_PAYLOAD_SHA256: &str = {:?};\n\
+             pub const APP_PAYLOAD_ZLIB: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/antico-app.payload.zlib\"));\n",
+            raw.len(),
+            sha
+        ));
+    } else if target_os == "windows" {
+        panic!(
+            "Windows employee app payload not found at {}. Build it first with:\n\
+             cd desktop-app && RUSTFLAGS=\"-C target-feature=+crt-static\" cargo xwin build --release --target x86_64-pc-windows-msvc",
+            app_candidate.display()
+        );
+    } else {
+        std::fs::write(&app_zlib_out, []).expect("failed to write empty antico-app payload");
+        meta.push_str(
+            "pub const APP_PAYLOAD_PRESENT: bool = false;\n\
+             pub const APP_PAYLOAD_RAW_LEN: usize = 0;\n\
+             pub const APP_PAYLOAD_SHA256: &str = \"\";\n\
+             pub const APP_PAYLOAD_ZLIB: &[u8] = &[];\n",
         );
     }
 

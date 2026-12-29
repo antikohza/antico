@@ -56,7 +56,7 @@
 
 | File | What it is |
 | :--- | :--- |
-| [**`antico-setup-windows-x64.exe`**](https://github.com/antikohza/antico/releases/latest/download/antico-setup-windows-x64.exe) | Bare-PC Windows installer (bundles `antico.exe` + official Tailscale MSI; zero pre-installed deps; monochrome dark/light UI) |
+| [**`antico-setup-windows-x64.exe`**](https://github.com/antikohza/antico/releases/latest/download/antico-setup-windows-x64.exe) | Bare-PC Windows installer (bundles `antico.exe`, `antico-app.exe` + Desktop `antico.lnk` with **Stack**, and official Tailscale MSI; zero pre-installed deps) |
 | [**`antico-windows-x64.exe`**](https://github.com/antikohza/antico/releases/latest/download/antico-windows-x64.exe) | Standalone static-CRT Windows daemon binary (zero `VCRUNTIME140.dll` dependency) |
 | [**`antico-app-windows-x64.exe`**](https://github.com/antikohza/antico/releases/latest/download/antico-app-windows-x64.exe) | Simple monochrome employee status app for Windows (`Connected` / `Not connected`, `Restart` / `Repair` / `Update antico`, built-in offline **Stack** mini-game) |
 | [**`antico-app-darwin-arm64`**](https://github.com/antikohza/antico/releases/latest/download/antico-app-darwin-arm64) | Simple monochrome employee status app for Apple Silicon macOS (same UI + **Stack** game) |

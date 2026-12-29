@@ -642,6 +642,30 @@ Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object {
 "#;
 
 #[cfg(windows)]
+fn create_desktop_shortcut(target: &Path, work_dir: &Path) -> Result<(), String> {
+    let target_s = target.to_string_lossy().replace('\'', "''");
+    let work_s = work_dir.to_string_lossy().replace('\'', "''");
+    let ps = format!(
+        "$desk = [Environment]::GetFolderPath('Desktop'); \
+         if (-not $desk) {{ exit 1 }}; \
+         $ws = New-Object -ComObject WScript.Shell; \
+         $lnk = $ws.CreateShortcut((Join-Path $desk 'antico.lnk')); \
+         $lnk.TargetPath = '{target_s}'; \
+         $lnk.WorkingDirectory = '{work_s}'; \
+         $lnk.Description = 'antico'; \
+         $lnk.Save()"
+    );
+    let out = hidden_cmd("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+        .output()
+        .map_err(|e| format!("shortcut spawn error: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn cleanup_daemon_after_cancel() {
     let _ = hidden_cmd("schtasks")
         .args(["/End", "/TN", "AnticoDaemon"])
@@ -1128,6 +1152,44 @@ fn run_windows_install(
             format!("write {}: {e}", exe_path.display()),
         )
     })?;
+
+    // Unpack the employee desktop app ("antico") + create Desktop shortcut (works with OneDrive Desktop too).
+    if embedded::APP_PAYLOAD_PRESENT {
+        let _ = hidden_cmd("taskkill")
+            .args(["/F", "/IM", "antico-app.exe"])
+            .output();
+        let app_exe_path = install_dir.join("antico-app.exe");
+        let mut app_dec = ZlibDecoder::new(embedded::APP_PAYLOAD_ZLIB);
+        let mut app_raw = Vec::with_capacity(embedded::APP_PAYLOAD_RAW_LEN);
+        app_dec.read_to_end(&mut app_raw).map_err(|e| {
+            (
+                "Unpack hit a snag".into(),
+                "The desktop app file might be damaged. Grab a fresh copy and retry.".into(),
+                format!("antico-app zlib decode error: {e}"),
+            )
+        })?;
+        let mut app_hasher = Sha256::new();
+        app_hasher.update(&app_raw);
+        let app_digest = hex::encode(app_hasher.finalize());
+        if app_digest != embedded::APP_PAYLOAD_SHA256 {
+            return Err((
+                "Unpack hit a snag".into(),
+                "The desktop app file didn't match its check. Grab a fresh copy.".into(),
+                format!(
+                    "antico-app sha256 mismatch: expected {}, got {app_digest}",
+                    embedded::APP_PAYLOAD_SHA256
+                ),
+            ));
+        }
+        std::fs::write(&app_exe_path, &app_raw).map_err(|e| {
+            (
+                "Couldn't write the app".into(),
+                "Close any open antico window and hit retry.".into(),
+                format!("write {}: {e}", app_exe_path.display()),
+            )
+        })?;
+        let _ = create_desktop_shortcut(&app_exe_path, &install_dir);
+    }
 
     if check_cancel() {
         return Ok(());
