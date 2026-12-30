@@ -9,8 +9,9 @@ use eframe::egui::{
 };
 
 use crate::installer::{
-    default_laptop_name, is_elevated, mask_secret, needs_join_code, open_url, relaunch_elevated,
-    sanitize_node_id, spawn_install, InstallOptions, ProgressEvent, StageState, STAGE_LABELS,
+    default_laptop_name, has_hub_login, is_elevated, mask_secret, needs_join_code, open_url,
+    relaunch_elevated, sanitize_node_id, spawn_install, InstallOptions, ProgressEvent, StageState,
+    STAGE_LABELS,
 };
 use crate::theme::{Palette, ThemeMode};
 
@@ -41,6 +42,7 @@ pub struct SetupApp {
     pub show_join_code: bool,
     pub keep_awake: bool,
     pub hub_only: bool,
+    pub show_hub_only: bool,
     pub auto_update: bool,
     pub hub_login: String,
     pub port: u16,
@@ -130,6 +132,9 @@ impl SetupApp {
             ),
         };
 
+        let show_hub_only = demo_mode || has_hub_login(hub_login.as_deref());
+        let effective_hub_only = hub_only && show_hub_only;
+
         Self {
             theme,
             screen,
@@ -138,7 +143,8 @@ impl SetupApp {
             auth_key,
             show_join_code,
             keep_awake,
-            hub_only,
+            hub_only: effective_hub_only,
+            show_hub_only,
             auto_update,
             hub_login: hub_login.unwrap_or_default(),
             port: 8765,
@@ -708,15 +714,17 @@ impl SetupApp {
             p,
         );
         ui.add_space(14.0);
-        // Toggle 2
-        draw_toggle_row(
-            ui,
-            "toggle_hub",
-            "Only let the hub connect",
-            &mut self.hub_only,
-            p,
-        );
-        ui.add_space(14.0);
+        // Toggle 2 (only shown when a hub login is embedded or supplied via --hub)
+        if self.show_hub_only {
+            draw_toggle_row(
+                ui,
+                "toggle_hub",
+                "Only let the hub connect",
+                &mut self.hub_only,
+                p,
+            );
+            ui.add_space(14.0);
+        }
         // Toggle 3
         draw_toggle_row(
             ui,

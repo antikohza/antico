@@ -317,6 +317,15 @@ pub fn needs_join_code(cli_key: Option<&str>) -> bool {
     !tailscale_is_running() && resolve_preconfigured_auth_key(cli_key).is_none()
 }
 
+fn has_hub_login_with(cli_hub: Option<&str>, embedded_hub: &str) -> bool {
+    cli_hub.map(|s| !s.trim().is_empty()).unwrap_or(false) || !embedded_hub.trim().is_empty()
+}
+
+/// Return true when a hub login is supplied via CLI (`--hub`) or baked into the installer.
+pub fn has_hub_login(cli_hub: Option<&str>) -> bool {
+    has_hub_login_with(cli_hub, embedded::EMBEDDED_HUB_LOGIN)
+}
+
 /// Return true if the current process is running elevated (Administrator on Windows).
 #[allow(dead_code)]
 pub fn is_elevated() -> bool {
@@ -1240,13 +1249,9 @@ fn run_windows_install(
     } else {
         embedded::EMBEDDED_HUB_LOGIN.trim()
     };
-    if opts.hub_only && effective_hub.is_empty() {
-        return Err((
-            "Hub login needed".into(),
-            "\"Only let the hub connect\" is on, but no hub login was provided. Turn that switch off or relaunch with --hub.".into(),
-            "hub_only == true with empty hub_login and empty EMBEDDED_HUB_LOGIN".into(),
-        ));
-    }
+    // On public builds with no hub login baked in (and no --hub flag), gracefully
+    // fall back to bearer-token + tagged-peer mode instead of blocking non-technical users.
+    let effective_hub_only = opts.hub_only && !effective_hub.is_empty();
 
     let effective_update_repo = embedded::EMBEDDED_UPDATE_REPO.trim().trim_matches('/');
 
@@ -1273,7 +1278,7 @@ fn run_windows_install(
         if !effective_update_repo.is_empty() {
             cmd.args(["--update-repo", effective_update_repo]);
         }
-        if opts.hub_only {
+        if effective_hub_only {
             cmd.args(["--tailscale-user", effective_hub]);
         } else if !effective_hub.is_empty() {
             cmd.args(["--tailscale-user", effective_hub, "--allow-tagged-peers"]);
@@ -1320,7 +1325,7 @@ fn run_windows_install(
             obj.insert("denied_path_prefixes".into(), serde_json::json!([]));
             obj.insert(
                 "allow_tagged_peers".into(),
-                serde_json::Value::Bool(!opts.hub_only),
+                serde_json::Value::Bool(!effective_hub_only),
             );
             obj.insert(
                 "auto_update".into(),
@@ -1336,7 +1341,7 @@ fn run_windows_install(
                     serde_json::Value::String(effective_update_repo.to_string()),
                 );
             }
-            if opts.hub_only {
+            if effective_hub_only {
                 obj.insert(
                     "allowed_tailscale_users".into(),
                     serde_json::json!([effective_hub]),
@@ -1962,6 +1967,14 @@ mod tests {
         assert!(!needs_join_code_with(false, None, Some(&tmp), ""));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn has_hub_login_detects_cli_or_embedded() {
+        assert!(!has_hub_login_with(None, ""));
+        assert!(!has_hub_login_with(Some("   "), "  "));
+        assert!(has_hub_login_with(Some("owner@example.com"), ""));
+        assert!(has_hub_login_with(None, "owner@example.com"));
     }
 
     #[test]
