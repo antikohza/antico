@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const ART_PATH = '/Users/kohza/Documents/Antimatter/antico/design/art/cartridge_label.svg';
-const OUT_JSX = '/Users/kohza/Documents/Antimatter/antico/design/jsx/concept_a.jsx';
-const OUT_ARGS = '/Users/kohza/Documents/Antimatter/antico/design/jsx/concept_a_render_args.json';
+const JSX_DIR = path.dirname(new URL(import.meta.url).pathname);
+const DESIGN_DIR = path.resolve(JSX_DIR, '..');
+const ART_PATH = path.join(DESIGN_DIR, 'art', 'cartridge_label.svg');
+const OUT_JSX = path.join(JSX_DIR, 'concept_a.jsx');
+const OUT_ARGS = path.join(JSX_DIR, 'concept_a_render_args.json');
 
 let svgMarkup = '';
 if (fs.existsSync(ART_PATH)) {

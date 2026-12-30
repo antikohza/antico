@@ -5,7 +5,7 @@ import json
 import re
 from pathlib import Path
 
-DESIGN_DIR = Path("/Users/kohza/Documents/Antimatter/antico/design")
+DESIGN_DIR = Path(__file__).resolve().parent.parent
 SVG_PATH = DESIGN_DIR / "art" / "isometric_core.svg"
 OUT_JSX = DESIGN_DIR / "jsx" / "concept_d_forge.jsx"
 OUT_ARGS = DESIGN_DIR / "jsx" / "render_args.json"

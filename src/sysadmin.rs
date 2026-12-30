@@ -1758,7 +1758,7 @@ mod tests {
         assert!(is_dangerous_delete_target(Path::new(r"\\?\UNC\server\share\")));
 
         assert!(!is_dangerous_delete_target(Path::new("/tmp/antico_test_dir")));
-        assert!(!is_dangerous_delete_target(Path::new(r"C:\Users\Aryan\tmp")));
+        assert!(!is_dangerous_delete_target(Path::new(r"C:\Users\Alice\tmp")));
         assert!(!is_dangerous_delete_target(Path::new(r"\\?\UNC\server\share\subdir")));
 
         assert!(fs_ops("delete", Path::new(""), None, true).is_err());
@@ -1826,7 +1826,7 @@ mod tests {
         assert!(validate_open_target("javascript:alert(1)").is_err());
         assert!(validate_open_target("https://example.com\nfoo").is_err());
         assert!(validate_open_target("https://example.com").is_ok());
-        assert!(validate_open_target(r"C:\Users\Aryan\notes.txt").is_ok());
+        assert!(validate_open_target(r"C:\Users\Alice\notes.txt").is_ok());
         assert!(validate_open_target("/Applications/Safari.app").is_ok());
     }
 

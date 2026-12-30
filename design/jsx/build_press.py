@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-OUT_DIR = Path("/Users/kohza/Documents/Antimatter/antico/design/jsx")
+OUT_DIR = Path(__file__).resolve().parent
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 OUT_JSX = OUT_DIR / "concept_c_press.jsx"
 

@@ -3,7 +3,7 @@
 from pathlib import Path
 import re
 
-ROOT = Path("/Users/kohza/Documents/Antimatter/antico/design")
+ROOT = Path(__file__).resolve().parent.parent
 RADAR_SVG_PATH = ROOT / "art" / "atc_radar.svg"
 OUT_HTML = ROOT / "jsx" / "concept_b_flightdeck.html"
 OUT_HTML.parent.mkdir(parents=True, exist_ok=True)

@@ -148,7 +148,7 @@ Rated for a **pure-Rust `eframe` (`glow`) single binary** (exact visual craft + 
 
 ## 8. Recommended Ship Architecture (`antico-setup`)
 
-Create a **separate sibling binary crate** (or workspace member) at `/Users/kohza/Documents/Antimatter/antico/setup/` so `antico.exe` stays lean and never inherits GUI crates:
+Create a **separate sibling binary crate** (or workspace member) at `setup/` so `antico.exe` stays lean and never inherits GUI crates:
 
 ```text
 antico/

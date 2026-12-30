@@ -315,8 +315,8 @@ mod tests {
 
     #[test]
     fn peer_ip_uses_rightmost_xff() {
-        assert_eq!(extract_peer_ip("100.85.1.123, 100.64.0.10"), "100.64.0.10");
-        assert_eq!(extract_peer_ip("100.85.1.123, "), "100.85.1.123");
+        assert_eq!(extract_peer_ip("100.64.0.20, 100.64.0.10"), "100.64.0.10");
+        assert_eq!(extract_peer_ip("100.64.0.20, "), "100.64.0.20");
         assert_eq!(extract_peer_ip(""), "127.0.0.1");
     }
 

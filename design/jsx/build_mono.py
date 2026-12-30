@@ -6,10 +6,10 @@ import re
 import subprocess
 from pathlib import Path
 
-DESIGN_DIR = Path("/Users/kohza/Documents/Antimatter/antico/design")
+DESIGN_DIR = Path(__file__).resolve().parent.parent
 JSX_DIR = DESIGN_DIR / "jsx"
 BLANK_HTML = JSX_DIR / "blank.html"
-OPENPENCIL = "/Users/kohza/.local/bin/openpencil"
+OPENPENCIL = "openpencil"
 
 OUT_JSX = JSX_DIR / "concept_e_mono.jsx"
 OUT_ARGS = JSX_DIR / "concept_e_mono_args.json"
