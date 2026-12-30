@@ -1462,6 +1462,23 @@ async fn handle_node_action(
     }
 }
 
+fn normalize_peer_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed = reqwest::Url::parse(&candidate).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    Some(candidate)
+}
+
 async fn handle_pair(
     State(state): State<HubState>,
     Json(body): Json<PairRequest>,
@@ -1475,17 +1492,13 @@ async fn handle_pair(
             .into_response();
     }
 
-    let peer_url = body.peer_url.trim().trim_end_matches('/').to_string();
-    match reqwest::Url::parse(&peer_url) {
-        Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => {}
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": "Enter a valid link address" })),
-            )
-                .into_response();
-        }
-    }
+    let Some(peer_url) = normalize_peer_url(&body.peer_url) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Enter a valid link address" })),
+        )
+            .into_response();
+    };
 
     let token = body.token.trim();
     if token.is_empty() {
@@ -2071,5 +2084,28 @@ mod tests {
 
         peer_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_peer_url_auto_prepends_https() {
+        assert_eq!(
+            normalize_peer_url("spain-1.example.ts.net").as_deref(),
+            Some("https://spain-1.example.ts.net")
+        );
+        assert_eq!(
+            normalize_peer_url("  spain-1.example.ts.net/  ").as_deref(),
+            Some("https://spain-1.example.ts.net")
+        );
+        assert_eq!(
+            normalize_peer_url("https://spain-1.example.ts.net/").as_deref(),
+            Some("https://spain-1.example.ts.net")
+        );
+        assert_eq!(
+            normalize_peer_url("http://127.0.0.1:8765").as_deref(),
+            Some("http://127.0.0.1:8765")
+        );
+        assert_eq!(normalize_peer_url(""), None);
+        assert_eq!(normalize_peer_url("ftp://example.com"), None);
+        assert_eq!(normalize_peer_url("bad host name"), None);
     }
 }

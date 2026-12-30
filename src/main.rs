@@ -29,7 +29,7 @@ use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{
-    default_denied_prefixes, generate_hex_token, load_config, load_fleet_config, load_token,
+    default_denied_prefixes, generate_hex_token, load_config, load_token,
     AnticoConfig, WorkspacesConfig, DEFAULT_PORT, DEFAULT_TOKEN_ENV_VAR, PROTOCOL_VERSION,
 };
 use crate::util::{atomic_write_bytes, expand_tilde, lock_down_secret_file, read_text_no_bom};
@@ -342,8 +342,7 @@ async fn main() -> Result<()> {
         }
 
         Command::Fleet { config } => {
-            let cfg = load_fleet_config(&expand_tilde(&config))?;
-            proxy::run_fleet_proxy(cfg).await?;
+            proxy::run_fleet_proxy_from_path(expand_tilde(&config)).await?;
         }
 
         Command::Hub { config, bind, port } => {

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,10 +9,10 @@ use anyhow::{Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
 
-use crate::config::{load_token, FleetConfig, DEFAULT_TOKEN_ENV_VAR, PROTOCOL_VERSION};
+use crate::config::{load_fleet_config, load_token, FleetConfig, DEFAULT_TOKEN_ENV_VAR, PROTOCOL_VERSION};
 use crate::security::mask_token;
 
 #[derive(Debug, thiserror::Error)]
@@ -430,20 +431,26 @@ pub async fn run_stdio_proxy(
     Ok(())
 }
 
-/// Multi-node fleet MCP server: manage all remote laptops from a single MCP entry.
-pub async fn run_fleet_proxy(config: FleetConfig) -> Result<()> {
-    enum NodeState {
-        Ready {
-            endpoint: String,
-            token: String,
-            client: Client,
-        },
-        Unavailable {
-            error: String,
-        },
-    }
+#[derive(Clone)]
+enum FleetNodeState {
+    Ready {
+        endpoint: String,
+        token: String,
+        client: Client,
+    },
+    Unavailable {
+        error: String,
+    },
+}
 
-    let mut nodes: HashMap<String, NodeState> = HashMap::new();
+struct FleetPool {
+    nodes: HashMap<String, FleetNodeState>,
+    node_names: Vec<String>,
+    raw_bytes: Option<Vec<u8>>,
+}
+
+fn build_fleet_pool(config: &FleetConfig, raw_bytes: Option<Vec<u8>>) -> FleetPool {
+    let mut nodes: HashMap<String, FleetNodeState> = HashMap::new();
     let mut node_names: Vec<String> = Vec::new();
     for (name, cfg) in &config.nodes {
         let state = match load_token(Some(&cfg.token_file), DEFAULT_TOKEN_ENV_VAR) {
@@ -453,21 +460,21 @@ pub async fn run_fleet_proxy(config: FleetConfig) -> Result<()> {
                 cfg.connect_timeout_sec as f64,
                 cfg.read_timeout_sec,
             ) {
-                Ok(client) => NodeState::Ready {
+                Ok(client) => FleetNodeState::Ready {
                     endpoint: mcp_endpoint(&cfg.peer_url),
                     token,
                     client,
                 },
                 Err(err) => {
                     eprintln!("antico-fleet: warning: node '{name}' unavailable: {err}");
-                    NodeState::Unavailable {
+                    FleetNodeState::Unavailable {
                         error: err.to_string(),
                     }
                 }
             },
             Err(err) => {
                 eprintln!("antico-fleet: warning: node '{name}' unavailable: {err}");
-                NodeState::Unavailable {
+                FleetNodeState::Unavailable {
                     error: err.to_string(),
                 }
             }
@@ -476,9 +483,67 @@ pub async fn run_fleet_proxy(config: FleetConfig) -> Result<()> {
         node_names.push(name.clone());
     }
     node_names.sort();
+    FleetPool {
+        nodes,
+        node_names,
+        raw_bytes,
+    }
+}
 
-    let nodes = Arc::new(nodes);
-    let node_names = Arc::new(node_names);
+/// Reloads `fleet.json` if its raw contents changed. Returns `true` when the node list changed.
+async fn maybe_reload_fleet_pool(path: &PathBuf, pool: &Arc<RwLock<FleetPool>>) -> bool {
+    let Ok(bytes) = tokio::fs::read(path).await else {
+        return false;
+    };
+    {
+        let guard = pool.read().await;
+        if guard.raw_bytes.as_deref() == Some(bytes.as_slice()) {
+            return false;
+        }
+    }
+    let cfg = match load_fleet_config(path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "antico-fleet: warning: failed to reload {}: {err}",
+                path.display()
+            );
+            return false;
+        }
+    };
+    let next = build_fleet_pool(&cfg, Some(bytes));
+    let mut guard = pool.write().await;
+    let changed = guard.node_names != next.node_names;
+    *guard = next;
+    if changed {
+        eprintln!(
+            "antico-fleet: reloaded {} ({} nodes)",
+            path.display(),
+            guard.node_names.len()
+        );
+    }
+    changed
+}
+
+/// Multi-node fleet MCP server with hot-reload from `fleet.json`.
+pub async fn run_fleet_proxy_from_path(config_path: PathBuf) -> Result<()> {
+    let raw = tokio::fs::read(&config_path).await.ok();
+    let cfg = load_fleet_config(&config_path)?;
+    run_fleet_proxy_inner(cfg, Some(config_path), raw).await
+}
+
+/// Multi-node fleet MCP server: manage all remote laptops from a single MCP entry.
+#[allow(dead_code)]
+pub async fn run_fleet_proxy(config: FleetConfig) -> Result<()> {
+    run_fleet_proxy_inner(config, None, None).await
+}
+
+async fn run_fleet_proxy_inner(
+    config: FleetConfig,
+    watch_path: Option<PathBuf>,
+    initial_raw: Option<Vec<u8>>,
+) -> Result<()> {
+    let pool = Arc::new(RwLock::new(build_fleet_pool(&config, initial_raw)));
     let stdin = tokio::io::stdin();
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
     let mut lines = BufReader::new(stdin).lines();
@@ -526,11 +591,27 @@ pub async fn run_fleet_proxy(config: FleetConfig) -> Result<()> {
             .unwrap_or("")
             .to_string();
 
-        let nodes = Arc::clone(&nodes);
-        let node_names = Arc::clone(&node_names);
+        let pool = Arc::clone(&pool);
+        let watch_path = watch_path.clone();
         let stdout = Arc::clone(&stdout);
 
         tasks.spawn(async move {
+            let list_changed = if let Some(ref p) = watch_path {
+                maybe_reload_fleet_pool(p, &pool).await
+            } else {
+                false
+            };
+            if list_changed && method != "initialize" {
+                let _ = write_json_line(
+                    &stdout,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/tools/list_changed"
+                    }),
+                )
+                .await;
+            }
+
             let reply = match method.as_str() {
                 "initialize" => {
                     let params = req.get("params").unwrap_or(&Value::Null);
@@ -539,13 +620,14 @@ pub async fn run_fleet_proxy(config: FleetConfig) -> Result<()> {
                         "id": req_id,
                         "result": {
                             "protocolVersion": negotiate_protocol_version(params),
-                            "capabilities": { "tools": { "listChanged": false } },
+                            "capabilities": { "tools": { "listChanged": true } },
                             "serverInfo": { "name": "antico-fleet", "version": PROTOCOL_VERSION }
                         }
                     })
                 }
                 "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
                 "tools/list" => {
+                    let node_names = pool.read().await.node_names.clone();
                     let tools = vec![
                         json!({
                             "name": "fleet_status",
@@ -558,7 +640,7 @@ pub async fn run_fleet_proxy(config: FleetConfig) -> Result<()> {
                             "inputSchema": {
                                 "type": "object",
                                 "properties": {
-                                    "node": { "type": "string", "enum": *node_names },
+                                    "node": { "type": "string", "enum": node_names },
                                     "tool": { "type": "string" },
                                     "arguments": { "type": "object", "default": {} }
                                 },
@@ -575,11 +657,15 @@ pub async fn run_fleet_proxy(config: FleetConfig) -> Result<()> {
 
                     match name {
                         "fleet_status" => {
+                            let (node_names, nodes) = {
+                                let guard = pool.read().await;
+                                (guard.node_names.clone(), guard.nodes.clone())
+                            };
                             let mut probe_set = JoinSet::new();
                             let mut out = serde_json::Map::new();
                             for n in node_names.iter() {
                                 match &nodes[n] {
-                                    NodeState::Ready {
+                                    FleetNodeState::Ready {
                                         endpoint,
                                         token,
                                         client,
@@ -641,7 +727,7 @@ pub async fn run_fleet_proxy(config: FleetConfig) -> Result<()> {
                                             }
                                         });
                                     }
-                                    NodeState::Unavailable { error } => {
+                                    FleetNodeState::Unavailable { error } => {
                                         out.insert(
                                             n.clone(),
                                             json!({
@@ -673,8 +759,9 @@ pub async fn run_fleet_proxy(config: FleetConfig) -> Result<()> {
                             let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("");
                             let tool_args =
                                 args.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                            match nodes.get(node) {
-                                Some(NodeState::Ready {
+                            let node_state = pool.read().await.nodes.get(node).cloned();
+                            match node_state {
+                                Some(FleetNodeState::Ready {
                                     endpoint,
                                     token,
                                     client,
@@ -685,7 +772,7 @@ pub async fn run_fleet_proxy(config: FleetConfig) -> Result<()> {
                                         "method": "tools/call",
                                         "params": { "name": tool, "arguments": tool_args }
                                     });
-                                    match forward_rpc(client, endpoint, token, &call).await {
+                                    match forward_rpc(&client, &endpoint, &token, &call).await {
                                         Ok(mut v) => {
                                             v["id"] = req_id;
                                             v
@@ -716,7 +803,7 @@ pub async fn run_fleet_proxy(config: FleetConfig) -> Result<()> {
                                         }),
                                     }
                                 }
-                                Some(NodeState::Unavailable { error }) => json!({
+                                Some(FleetNodeState::Unavailable { error }) => json!({
                                     "jsonrpc": "2.0",
                                     "id": req_id,
                                     "result": {
@@ -903,5 +990,57 @@ mod tests {
         assert!(!msg.contains("secret999"));
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn fleet_pool_hot_reloads_and_survives_malformed_json() {
+        let dir = std::env::temp_dir().join(format!("antico-fleet-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join("n1.token");
+        std::fs::write(&tok_path, "dummy-token-123456").unwrap();
+        let cfg_path = dir.join("fleet.json");
+
+        let cfg1 = serde_json::to_vec_pretty(&json!({
+            "nodes": {
+                "alpha": {
+                    "peer_url": "https://alpha.example.ts.net",
+                    "token_file": tok_path.to_string_lossy()
+                }
+            }
+        }))
+        .unwrap();
+        std::fs::write(&cfg_path, &cfg1).unwrap();
+        let loaded = load_fleet_config(&cfg_path).unwrap();
+        let pool = Arc::new(RwLock::new(build_fleet_pool(&loaded, Some(cfg1))));
+        assert_eq!(pool.read().await.node_names, vec!["alpha"]);
+
+        // Unchanged file -> false
+        assert!(!maybe_reload_fleet_pool(&cfg_path, &pool).await);
+
+        // Added node -> true & picks up beta
+        let cfg2 = serde_json::to_vec_pretty(&json!({
+            "nodes": {
+                "alpha": {
+                    "peer_url": "https://alpha.example.ts.net",
+                    "token_file": tok_path.to_string_lossy()
+                },
+                "beta": {
+                    "peer_url": "https://beta.example.ts.net",
+                    "token_file": tok_path.to_string_lossy()
+                }
+            }
+        }))
+        .unwrap();
+        std::fs::write(&cfg_path, &cfg2).unwrap();
+        assert!(maybe_reload_fleet_pool(&cfg_path, &pool).await);
+        assert_eq!(pool.read().await.node_names, vec!["alpha", "beta"]);
+
+        // Corrupt JSON -> false & preserves existing pool
+        std::fs::write(&cfg_path, b"{broken").unwrap();
+        assert!(!maybe_reload_fleet_pool(&cfg_path, &pool).await);
+        assert_eq!(pool.read().await.node_names, vec!["alpha", "beta"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
